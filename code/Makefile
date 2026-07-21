@@ -54,6 +54,7 @@ CFILES := src/glide2gl/src/Glide64/Combine.c \
     src/libretro-common/vfs/vfs_implementation.c \
     src/libretro/brumme_crc.c \
     src/libretro/libretronew.c \
+    src/libretro/netplay.c \
     src/mupen64plus-core/src/ai/ai_controller.c \
     src/mupen64plus-core/src/api/callbacks.c \
     src/mupen64plus-core/src/api/common.c \
@@ -226,7 +227,15 @@ n64wasm.js: $(FILES)
     -s EXPORTED_FUNCTIONS="['_main','_runMainLoop','_neilGetSoundBufferResampledAddress', \
     '_neilGetAudioWritePosition','_neil_serialize','_neil_unserialize','_neil_toast_message', \
     '_neil_export_eep','_neil_export_sra','_neil_export_fla','_neil_reset','_toggleFPS', '_neil_send_mobile_controls', \
-    '_neil_set_buffer_remaining','_neil_set_endframe_callback','_neil_set_double_speed']" \
+    '_neil_set_buffer_remaining','_neil_set_endframe_callback','_neil_set_double_speed', \
+    '_netplay_set_enabled','_netplay_run_frame','_netplay_get_fps', \
+    '_netplay_capture_local_input','_netplay_set_controller_input', \
+    '_netplay_get_state_size','_netplay_get_state_buffer','_netplay_serialize_state','_netplay_unserialize_state', \
+    '_netplay_get_state_hash_low','_netplay_get_state_hash_high', \
+    '_netplay_get_rdram_hash_low','_netplay_get_rdram_hash_high', \
+    '_netplay_get_cpu_hash_low','_netplay_get_cpu_hash_high', \
+    '_netplay_get_rsp_hash_low','_netplay_get_rsp_hash_high', \
+    '_netplay_get_rdram_size','_netplay_get_build_id','_netplay_corrupt_rdram']" \
 	-s INVOKE_RUN=0 \
     && mv n64wasm.js ../dist/ \
     && mv n64wasm.wasm ../dist/
@@ -244,4 +253,3 @@ clean:
 	@echo "Cleaning"
 	@echo $(FILES)
 	rm -fr *.o */*.o */*/*.o */*/*/*.o */*/*/*/*.o
-	

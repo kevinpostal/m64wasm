@@ -1,0 +1,15 @@
+{
+  "name": "n64wasm-netplay-relay",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Two-peer WebSocket relay for the n64wasm netplay prototype",
+  "main": "netplay-relay.js",
+  "scripts": {
+    "start": "node netplay-relay.js",
+    "test": "node --test netplay-relay.test.js"
+  },
+  "license": "ISC",
+  "dependencies": {
+    "ws": "^8.18.3"
+  }
+}

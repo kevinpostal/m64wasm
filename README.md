@@ -18,6 +18,13 @@ Supports the following features -
 - Software Renderer Option
 - Mouse Controls
 
+## Experimental Netplay Prototype
+
+The repository includes a minimum viable two-player WebSocket netplay mode
+with delayed lockstep, per-frame state hashes, and host-authoritative full
+state repair. See [NETPLAY.md](NETPLAY.md) for exact build, relay, run, and
+deliberate-desynchronization instructions.
+
 
 You can try it here: https://www.neilb.net/n64wasm/
 

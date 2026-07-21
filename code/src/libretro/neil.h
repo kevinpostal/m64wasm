@@ -1,4 +1,7 @@
 #pragma once
+#include <stdint.h>
+#include "netplay.h"
+
 void neil_invoke_linker();
 void retro_init(void);
 void retro_deinit(void);

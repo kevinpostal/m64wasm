@@ -73,6 +73,8 @@ struct
 static void inputGetKeys_default( int Control, BUTTONS *Keys );
 typedef void (*get_keys_t)(int, BUTTONS*);
 static get_keys_t getKeys = inputGetKeys_default;
+static int netplay_input_override;
+static uint32_t netplay_controller_inputs[4];
 
 //NEILTODO - this is just a stub for now
 int16_t input_cb(int a, int b, int c, int d)
@@ -921,9 +923,45 @@ uint32_t egcvip_get_input(void* opaque)
     BUTTONS keys = { 0 };
     int channel = *(int*)opaque;
 
+    if (netplay_input_override)
+       return netplay_controller_inputs[channel];
+
     if (getKeys)
        getKeys(channel, &keys);
 
     return keys.Value;
 
+}
+
+uint32_t netplay_capture_local_input(void)
+{
+    BUTTONS keys = { 0 };
+    if (getKeys)
+       getKeys(0, &keys);
+    return keys.Value;
+}
+
+void netplay_set_controller_input(unsigned player, uint32_t buttons,
+                                  int stick_x, int stick_y)
+{
+    uint32_t value;
+    if (player >= 4)
+       return;
+
+    if (stick_x < -128) stick_x = -128;
+    if (stick_x > 127) stick_x = 127;
+    if (stick_y < -128) stick_y = -128;
+    if (stick_y > 127) stick_y = 127;
+
+    value = buttons & UINT32_C(0x0000ffff);
+    value |= ((uint32_t)(uint8_t)(int8_t)stick_x) << 16;
+    value |= ((uint32_t)(uint8_t)(int8_t)stick_y) << 24;
+    netplay_controller_inputs[player] = value;
+}
+
+void netplay_set_input_override(int enabled)
+{
+    netplay_input_override = enabled != 0;
+    if (!netplay_input_override)
+       memset(netplay_controller_inputs, 0, sizeof(netplay_controller_inputs));
 }

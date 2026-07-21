@@ -85,6 +85,7 @@ class MyClass {
 
         //comes from settings.js
         this.rivetsData.settings = window["N64WASMSETTINGS"];
+        this.netplay = new N64Netplay(this);
 
         if (this.rivetsData.settings.CLOUDSAVEURL!="")
         {
@@ -237,6 +238,7 @@ class MyClass {
             this.WriteConfigFile();
             this.initAudio(); //need to initAudio before next call for iOS to work
             await this.LoadSram();
+            await this.netplay.prepareCompatibility(byteArray);
             Module.callMain(['custom.v64']);
             this.findInDatabase();
             this.configureEmulator();
@@ -247,6 +249,7 @@ class MyClass {
             this.sendMobileControls = Module.cwrap('neil_send_mobile_controls', null, ['string','string','string']);
             this.setRemainingAudio = Module.cwrap('neil_set_buffer_remaining', null, ['number']);
             this.setDoubleSpeed = Module.cwrap('neil_set_double_speed', null, ['number']);
+            this.netplay.onEmulatorLoaded();
         }
 
     }

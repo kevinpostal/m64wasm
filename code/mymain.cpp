@@ -104,6 +104,8 @@ bool invert3P = false;
 bool invert4P = false;
 bool mobileMode = false;
 bool endframeCallback = false;
+bool netplayMode = false;
+bool netplayFrameRunning = false;
 
 extern "C" {
     int triangleCount = 0;
@@ -899,10 +901,42 @@ void getMouseAccelCurve(int* mouseAxis) {
 
 void mainLoopInner();
 
+void presentReadyFrame()
+{
+    if (getReadyToSwap() != 1)
+        return;
+
+    if (forceAngry)
+    {
+        glClearColor(184.0f / 255.0f, 213.0f / 255.0f, 238.0f / 255.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        drawAngryOpenGL();
+    }
+
+    if (showOverlay)
+        drawOverlay();
+
+    if (showFPS)
+        drawTextOpenGL(fps_text, 0, 0, fontcolorWhite, FONTSIZE_24);
+
+    if (toastCounter > 0)
+    {
+        drawTextOpenGL(toast_message, 0, 30, fontcolorWhite, FONTSIZE_24);
+        toastCounter--;
+    }
+
+    // In Emscripten this commits the completed WebGL frame. Netplay invokes
+    // it in the same browser callback as retro_run(), so presentation cannot
+    // race a second requestAnimationFrame loop.
+    SDL_GL_SwapWindow(WindowOpenGL);
+    resetReadyToSwap();
+    swapCount++;
+}
+
 void mainLoop()
 {
     mainLoopInner();
-    if (doubleSpeed)
+    if (doubleSpeed && !netplayMode)
     {
         mainLoopInner();
     }
@@ -1166,7 +1200,12 @@ void mainLoopInner()
     }
 
 
-    if (doubleSpeed)
+    if (netplayMode)
+    {
+        // The browser netplay scheduler is the only code allowed to advance
+        // the core while this mode is active.
+    }
+    else if (doubleSpeed)
     {
         retro_run();
     }
@@ -1186,43 +1225,8 @@ void mainLoopInner()
 
 
 
-    if(getReadyToSwap()==1)
-    {
-        if (forceAngry)
-        {
-            glClearColor(184.0f / 255.0f, 213.0f / 255.0f, 238.0f / 255.0f, 1.0f);
-            glClear(GL_COLOR_BUFFER_BIT);
-
-            drawAngryOpenGL();
-        }
-
-        if (showOverlay)
-        {
-            drawOverlay();
-        }
-
-        //draw fps
-        if (showFPS)
-        {
-            drawTextOpenGL(fps_text, 0, 0, fontcolorWhite, FONTSIZE_24);
-        }
-
-        if (toastCounter > 0)
-        {
-            drawTextOpenGL(toast_message, 0, 30, fontcolorWhite, FONTSIZE_24);
-            toastCounter--;
-        }
-        
-        //this only does something in the windows version
-        SDL_GL_SwapWindow(WindowOpenGL);
-
-        resetReadyToSwap();
-        swapCount++;
-
-        //for debugging pilotwings fix
-        // triangleCount = 0;
-        // globalTriangleTrigger++;
-    }
+    if (!netplayMode)
+        presentReadyFrame();
 
 
     limitFPS();
@@ -1418,6 +1422,40 @@ extern "C" {
     void toggleFPS(int show){
         if (show==1) showFPS = true;
         if (show==0) showFPS = false;
+    }
+
+    void netplay_set_enabled(int enabled)
+    {
+        netplayMode = enabled != 0;
+        if (netplayMode)
+        {
+            doubleSpeed = false;
+            netplay_set_input_override(1);
+        }
+        else
+        {
+            netplay_set_input_override(0);
+        }
+    }
+
+    int netplay_run_frame()
+    {
+        if (!netplayMode || netplayFrameRunning)
+            return 0;
+
+        netplayFrameRunning = true;
+        netplay_set_frame_active(1);
+        retro_run();
+        netplay_set_frame_active(0);
+        presentReadyFrame();
+        netplay_refresh_state_hash();
+        netplayFrameRunning = false;
+        return 1;
+    }
+
+    int netplay_get_fps()
+    {
+        return FPS;
     }
 
 }
