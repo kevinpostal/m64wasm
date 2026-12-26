@@ -2,7 +2,7 @@
 
 m64wasm adds online multiplayer to the N64Wasm Nintendo 64 emulator. Two to four players can play together from their own browsers using a keyboard, gamepad, or touch controls.
 
-[Play m64wasm at m64.omegaware.ca](https://m64.omegaware.ca/)
+[Play m64wasm on GitHub Pages](https://waveplate.github.io/m64wasm/)
 
 ## Play with friends
 
@@ -17,6 +17,8 @@ Each browser runs the same game and waits for every player's input before advanc
 
 - **`m64-webui/`** holds the browser client, emulator source, prebuilt WebAssembly, and Node.js reference relay. [Web UI guide](m64-webui/README.md)
 - **`m64-netplayd/`** holds the Rust daemon for dedicated rooms and the optional temporary ROM cache. Browsers connect over WebTransport or fall back to secure WebSocket. [Daemon guide](m64-netplayd/README.md)
+
+GitHub Pages serves the prebuilt `m64-webui/dist/` files from the `gh-pages` branch. Online rooms connect to the separate netplay relay.
 
 ## Local development
 
