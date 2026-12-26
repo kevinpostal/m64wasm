@@ -4,4 +4,6 @@
 multiplayer support. It runs Nintendo 64 games in the browser and supports
 direct WebRTC invitations or dedicated online rooms through `netplayd`.
 
+[Play m64wasm at m64.omegaware.ca](https://m64.omegaware.ca/)
+
 See [NETPLAY.md](NETPLAY.md) for usage and development details.

@@ -2,6 +2,8 @@
 
 m64wasm runs Nintendo 64 games in the browser with multiplayer for up to four players. Play through a direct WebRTC invitation or join a room on a dedicated relay.
 
+[Play m64wasm at m64.omegaware.ca](https://m64.omegaware.ca/)
+
 - [m64-webui](m64-webui/) contains the browser UI, emulator source, prebuilt WebAssembly, and Node.js reference relay.
 - [m64-netplayd](m64-netplayd/) contains the Rust netplay daemon with WebTransport and WebSocket support.
 
