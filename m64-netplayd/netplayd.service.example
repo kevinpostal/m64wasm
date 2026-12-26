@@ -1,0 +1,25 @@
+[Unit]
+Description=N64Wasm Rust netplay relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=netplay
+Group=netplay
+EnvironmentFile=/etc/m64-netplayd.env
+ExecStart=/opt/n64wasm/bin/netplayd
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

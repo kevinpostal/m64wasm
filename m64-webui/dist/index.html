@@ -1,0 +1,2658 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+    <title>N64 Wasm</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="keywords" content="N64 Emulator, N64 JavaScript Emulator, WebAssembly, HTML5, Nintendo 64">
+    <meta charset="UTF-8">
+    <script src="https://code.jquery.com/jquery-3.3.1.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/rivets/0.9.6/rivets.bundled.min.js"></script>
+    <link rel="stylesheet" href="https://maxcdn.bootstrapcdn.com/bootstrap/4.0.0/css/bootstrap.min.css">
+    <link rel="stylesheet" href="https://fonts.googleapis.com/icon?family=Material+Icons">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/popper.js/1.12.9/umd/popper.min.js"></script>
+    <script src="https://maxcdn.bootstrapcdn.com/bootstrap/4.0.0/js/bootstrap.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/toastr.js/latest/toastr.min.js"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/toastr.js/latest/css/toastr.min.css">
+    <script src="https://cdn.jsdelivr.net/npm/file-saver@2.0.2/dist/FileSaver.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/nipplejs/0.10.0/nipplejs.min.js"></script>
+    <script>
+        // Apply the saved theme before painting; new users start in dark mode.
+        const darkMode = localStorage.getItem('n64wasm-darkMode');
+        if (darkMode === null || darkMode === "true") {
+            document.documentElement.dataset.darkmode = true;
+        }
+    </script>
+    <style>
+        input[type="file"] {
+            display: none;
+        }
+
+        .table td,
+        .table th {
+            padding: 5px;
+        }
+
+        .regularTable td,
+        .regularTable th {
+            padding: 0;
+            vertical-align: top;
+            border-top: 0px;
+        }
+
+        .start-z-button {
+            background-color: rgb(189, 174, 173);
+        }
+
+        .b-a-button {
+            background-color: rgb(199, 199, 230);
+        }
+
+        .buttonhold {
+            background-color: lightsalmon;
+        }
+        
+        .nav-tabs .nav-item.show .nav-link,
+        .nav-tabs .nav-link.active {
+            color: #007bff;
+        }
+        .github-logo {
+            display:inline-block;
+            padding-left:10px;
+        }
+        .github-link {
+            color:black;
+            font-weight: 600;
+        }
+        .github-link:hover {
+            color:black;
+        }
+        .githubSvg {
+            height:21px;
+            width:21px;
+            color: black;
+        }
+        .touchsurface {
+            color: lightgray;
+            position: absolute;
+            width: 100%;
+            height: 800px;
+        }
+
+        [data-darkmode="true"] {
+            body {
+                background-color: black;
+                color: white;
+            }
+            #menuDiv {
+                color: black;
+            }
+            .card-body {
+                color:white;
+                background-color: rgb(20, 20, 20);
+            }
+            h1, a, .github-logo, .github-link, .github-link:hover, 
+            .githubSvg, label, th, input, ul {
+                color: white;
+            }
+
+            .modal-content, .form-control, .form-control:focus, .form-control:disabled {
+                background-color: rgb(20, 20, 20);
+                color: white;
+            }
+
+            .modal-content{
+                border: 3px solid white;
+            }
+
+            .start-z-button {
+                color: white;
+                background-color: rgb(42, 42, 42);
+            }
+
+            .b-a-button {
+                color: white;
+                background-color: rgb(80, 80, 80);
+            }
+
+            .touchsurface, .nav-link.active:hover {
+                color: rgb(72, 72, 72);
+                background-color: rgb(20, 20, 20);
+            }
+            
+            .buttonhold {
+                background-color: darkslategray;
+            }
+        }
+
+        #netplayPanel {
+            height: 100%;
+            max-width: none;
+            margin: 0;
+            text-align: left;
+            overflow-y: auto;
+            border: 0;
+        }
+
+        #netplayPanel code {
+            word-break: break-all;
+        }
+
+        #netplayRoomList td,
+        #netplayRoomList th {
+            vertical-align: middle;
+        }
+
+        #mobileNetplayButton {
+            position: fixed;
+            z-index: 1100;
+            top: calc(8px + env(safe-area-inset-top));
+            right: calc(8px + env(safe-area-inset-right));
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+        }
+
+        #mobileDiv {
+            width: 100%;
+            height: 100dvh !important;
+            overflow-y: auto;
+        }
+
+        .netplay-mobile-only {
+            display: none;
+        }
+
+        #netplayPanel.netplay-mobile {
+            position: fixed;
+            z-index: 2000;
+            inset: 0;
+            max-width: none;
+            margin: 0;
+            border: 0;
+            border-radius: 0;
+            overflow-y: auto;
+            overscroll-behavior: contain;
+        }
+
+        #netplayPanel.netplay-mobile .netplay-mobile-only {
+            display: inline-block;
+        }
+
+        #netplayPanel.netplay-mobile .card-body {
+            padding: calc(12px + env(safe-area-inset-top))
+                calc(12px + env(safe-area-inset-right))
+                calc(12px + env(safe-area-inset-bottom))
+                calc(12px + env(safe-area-inset-left));
+        }
+
+        html,
+        body {
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+        }
+
+        body {
+            background: #e9edf3;
+        }
+
+        #applicationShell {
+            display: grid;
+            grid-template-columns: minmax(240px, 290px) minmax(0, 1fr)
+                minmax(340px, 410px);
+            gap: 12px;
+            width: 100%;
+            height: 100dvh;
+            padding: 12px;
+        }
+
+        #maindiv,
+        #middleDiv,
+        #netplayDock {
+            min-width: 0;
+            min-height: 0;
+            border: 1px solid rgba(0, 0, 0, 0.1);
+            border-radius: 12px;
+            background: white;
+            box-shadow: 0 4px 18px rgba(20, 30, 50, 0.08);
+        }
+
+        #maindiv {
+            width: auto;
+            max-width: none;
+            margin: 0;
+            padding: 18px;
+            overflow-y: auto;
+            text-align: left !important;
+        }
+
+        #maindiv h1 {
+            margin: 0 0 18px;
+            font-size: 1.45rem;
+            font-weight: 700;
+            letter-spacing: -0.03em;
+        }
+
+        #topPanel .mt-4 {
+            margin-top: .65rem !important;
+        }
+
+        #topPanel .btn {
+            width: 100%;
+        }
+
+        #topPanel .btn-group {
+            width: 100%;
+        }
+
+        #topPanel .form-group {
+            width: 100% !important;
+            margin-bottom: .75rem !important;
+        }
+
+        #dropArea {
+            width: 100% !important;
+            height: 92px !important;
+            padding: 20px 8px;
+            border-radius: 10px;
+        }
+
+        #dropArea br {
+            display: none;
+        }
+
+        #middleDiv {
+            position: relative;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            overflow: hidden;
+            background:
+                radial-gradient(circle at 50% 35%, #313948 0, #151922 60%);
+        }
+
+        #canvasDiv {
+            width: 100%;
+            line-height: 0;
+        }
+
+        #canvas {
+            width: min(100%, var(--emulator-width, 640px)) !important;
+            max-height: calc(100dvh - 48px);
+            object-fit: contain;
+        }
+
+        #emptyCanvasState {
+            width: min(900px, 100%);
+            max-height: 100%;
+            padding: 28px;
+            overflow-y: auto;
+            color: #d9e1ee;
+            text-align: center;
+        }
+
+        #emptyCanvasState .app-mark {
+            display: grid;
+            place-items: center;
+            width: 68px;
+            height: 68px;
+            margin: 0 auto 18px;
+            border: 1px solid rgba(255, 255, 255, .18);
+            border-radius: 18px;
+            background: rgba(255, 255, 255, .08);
+            font-size: 1.4rem;
+            font-weight: 800;
+        }
+
+        .empty-canvas-actions {
+            display: flex;
+            justify-content: center;
+            margin-top: 14px;
+        }
+
+        .rom-library {
+            margin-top: 24px;
+            text-align: left;
+        }
+
+        .rom-library-header {
+            display: flex;
+            align-items: baseline;
+            justify-content: space-between;
+            gap: 12px;
+            margin-bottom: 8px;
+        }
+
+        .rom-library-list {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr);
+            gap: 8px;
+        }
+
+        .rom-library-game {
+            display: flex;
+            min-width: 0;
+            align-items: center;
+            gap: 10px;
+            padding: 10px 12px;
+            border: 1px solid rgba(255, 255, 255, .16);
+            border-radius: 10px;
+            background: rgba(255, 255, 255, .07);
+            color: white;
+            text-align: left;
+        }
+
+        .rom-library-game:hover,
+        .rom-library-game:focus-visible {
+            border-color: #4ea1ff;
+            background: rgba(78, 161, 255, .14);
+            color: white;
+        }
+
+        .rom-library-game .material-icons {
+            flex: 0 0 auto;
+            color: #75b5ff;
+        }
+
+        .rom-library-game-copy {
+            min-width: 0;
+        }
+
+        .rom-library-game strong,
+        .rom-library-game small {
+            display: block;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        .rom-library-game small,
+        #romLibraryStatus {
+            color: #aeb8c7;
+            font-size: .72rem;
+        }
+
+        .rom-library-empty {
+            grid-column: 1 / -1;
+            padding: 14px;
+            border: 1px dashed rgba(255, 255, 255, .18);
+            border-radius: 10px;
+            color: #aeb8c7;
+            text-align: center;
+        }
+
+        #middleDiv .github-link {
+            position: absolute;
+            right: 14px;
+            bottom: 10px;
+            color: #adb7c7;
+            font-size: .78rem;
+        }
+
+        #middleDiv .githubSvg {
+            color: #adb7c7;
+        }
+
+        #netplayDock {
+            overflow: hidden;
+        }
+
+        #netplayPanel .card-body {
+            padding: 16px;
+        }
+
+        #netplayPanel .table-responsive {
+            max-height: 220px;
+            overflow-y: auto;
+        }
+
+        #romLoadingOverlay {
+            position: absolute;
+            z-index: 30;
+            inset: 0;
+            display: grid;
+            place-items: center;
+            padding: 20px;
+            background: rgba(9, 13, 20, .9);
+            backdrop-filter: blur(5px);
+        }
+
+        #romLoadingOverlay[hidden] {
+            display: none;
+        }
+
+        .rom-loading-card {
+            width: min(580px, 100%);
+            padding: 26px;
+            border: 1px solid rgba(255, 255, 255, .15);
+            border-radius: 16px;
+            background: #171c26;
+            color: white;
+            box-shadow: 0 18px 50px rgba(0, 0, 0, .35);
+            text-align: left;
+        }
+
+        .rom-loading-spinner {
+            width: 42px;
+            height: 42px;
+            margin: 0 0 16px;
+            border: 4px solid rgba(255, 255, 255, .18);
+            border-top-color: #4ea1ff;
+            border-radius: 50%;
+            animation: rom-loading-spin .8s linear infinite;
+        }
+
+        #romLoadingOverlay[data-state="error"] .rom-loading-spinner {
+            display: none;
+        }
+
+        #romLoadingOverlay[data-state="error"] .rom-loading-card {
+            border-color: rgba(235, 91, 91, .55);
+        }
+
+        .rom-loading-detail {
+            min-height: 1.25rem;
+            color: #aeb8c7;
+            font-size: .82rem;
+            line-height: 1.45;
+        }
+
+        .rom-loading-meta {
+            display: flex;
+            justify-content: space-between;
+            margin-top: 6px;
+            color: #8f9bad;
+            font-size: .72rem;
+        }
+
+        .rom-loading-log {
+            max-height: 126px;
+            margin: 14px 0 0;
+            padding: 10px 12px;
+            overflow-y: auto;
+            border: 1px solid rgba(255, 255, 255, .1);
+            border-radius: 8px;
+            background: rgba(0, 0, 0, .2);
+            color: #aeb8c7;
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            font-size: .7rem;
+            line-height: 1.45;
+            list-style: none;
+        }
+
+        .rom-loading-log li + li {
+            margin-top: 3px;
+        }
+
+        @keyframes rom-loading-spin {
+            to { transform: rotate(360deg); }
+        }
+
+        [data-darkmode="true"] #maindiv,
+        [data-darkmode="true"] #netplayDock {
+            border-color: #313641;
+            background: #141414;
+        }
+
+        [data-darkmode="true"] body {
+            background: #08090b;
+        }
+
+        @media (max-width: 1050px) {
+            #applicationShell {
+                grid-template-columns: minmax(220px, 270px) minmax(0, 1fr)
+                    minmax(310px, 360px);
+                gap: 8px;
+                padding: 8px;
+            }
+        }
+
+        @media (max-width: 760px) {
+            #applicationShell {
+                grid-template-columns: minmax(0, 1fr);
+                grid-template-rows: 245px minmax(0, 1fr);
+            }
+
+            #maindiv {
+                padding: 12px;
+            }
+
+            #maindiv h1 {
+                margin-bottom: 8px;
+                font-size: 1.2rem;
+            }
+
+            #dropAreaWrapper {
+                display: none;
+            }
+
+            #middleDiv {
+                display: none;
+            }
+
+            #netplayDock {
+                grid-row: 2;
+            }
+
+            #netplayPanel .card-body {
+                padding: 12px;
+            }
+
+            #netplayPanel .netplay-intro {
+                display: none;
+            }
+
+            #netplayPanel .form-row > .form-group {
+                flex: 0 0 50%;
+                max-width: 50%;
+                margin-bottom: .5rem;
+            }
+
+            #netplayPanel .form-row > .form-group:first-child {
+                flex-basis: 100%;
+                max-width: 100%;
+            }
+
+            #netplayPanel .d-flex > .btn {
+                padding: .375rem .5rem;
+                font-size: .82rem;
+            }
+
+            #netplayPanel .table-responsive {
+                max-height: 170px;
+            }
+        }
+
+        /* Game-first application layout. */
+        #applicationShell {
+            grid-template-columns: minmax(0, 1fr);
+            grid-template-rows: minmax(0, 3fr) minmax(220px, 1fr);
+            gap: 8px;
+            padding: 8px;
+        }
+
+        #middleDiv {
+            grid-row: 1;
+            flex-direction: column;
+        }
+
+        #canvasDiv {
+            flex: 1;
+            min-height: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        #canvas {
+            max-height: calc(75dvh - 70px);
+        }
+
+        #netplayDock {
+            grid-row: 2;
+        }
+
+        #maindiv {
+            position: fixed;
+            z-index: 1050;
+            left: 16px;
+            bottom: calc(max(25dvh, 220px) + 18px);
+            right: 16px;
+            width: auto;
+            max-width: none;
+            min-width: 0;
+            min-height: 0;
+            padding: 0;
+            overflow: visible;
+            border: 0;
+            background: transparent;
+            box-shadow: none;
+        }
+
+        #maindiv h1,
+        #dropAreaWrapper,
+        #mydiv {
+            display: none !important;
+        }
+
+        #topPanel > .preload-options {
+            display: none !important;
+        }
+
+        #topPanel .btn {
+            width: auto;
+        }
+
+        .app-action-dock {
+            display: flex;
+            gap: 8px;
+            padding: 0 !important;
+            border: 0 !important;
+            background: transparent !important;
+            box-shadow: none !important;
+        }
+
+        .app-toolbar {
+            align-items: center;
+            width: 100%;
+            padding: 0 !important;
+            overflow-x: auto;
+            scrollbar-width: none;
+        }
+
+        .app-toolbar::-webkit-scrollbar {
+            display: none;
+        }
+
+        .app-toolbar-spacer {
+            flex: 1;
+        }
+
+        .toolbar-server {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            width: min(360px, 32vw);
+            margin-left: auto;
+            padding: 5px 7px;
+            border: 1px solid rgba(255, 255, 255, .14);
+            border-radius: 10px;
+            background: rgba(15, 19, 27, .72);
+        }
+
+        .toolbar-rom-select {
+            flex: 0 1 260px;
+            min-width: 150px;
+            max-width: 260px;
+        }
+
+        .toolbar-rom-select .form-control {
+            border-color: #59616d;
+            background: #202631;
+            color: white;
+        }
+
+        .toolbar-delay {
+            display: flex;
+            flex: 0 0 auto;
+            align-items: center;
+            gap: 5px;
+            padding: 5px 7px;
+            border: 1px solid rgba(255, 255, 255, .14);
+            border-radius: 10px;
+            background: rgba(15, 19, 27, .72);
+            color: #9da7b6;
+        }
+
+        .toolbar-delay .material-icons {
+            font-size: 19px;
+        }
+
+        .toolbar-delay .form-control {
+            width: 48px;
+            border-color: #59616d;
+            background: #202631;
+            color: white;
+        }
+
+        .toolbar-volume {
+            min-width: 116px;
+        }
+
+        .toolbar-volume .form-control {
+            width: 76px;
+            padding: 0;
+            border: 0;
+            background: transparent;
+        }
+
+        .toolbar-server .material-icons {
+            color: #9da7b6;
+            font-size: 19px;
+        }
+
+        .toolbar-server .form-control {
+            min-width: 80px;
+            border-color: #59616d;
+            background: #202631;
+            color: white;
+        }
+
+        .toolbar-server .btn {
+            color: #b8c0cc;
+            border-color: #59616d;
+        }
+
+        .app-icon-button {
+            display: inline-grid;
+            place-items: center;
+            width: 48px !important;
+            height: 48px;
+            margin: 0 !important;
+            padding: 0;
+            border-radius: 14px;
+            font-size: 1.25rem;
+            line-height: 1;
+            box-shadow: 0 5px 16px rgba(0, 0, 0, .25);
+            flex: 0 0 48px;
+        }
+
+        .app-icon-button .material-icons {
+            font-size: 23px;
+        }
+
+        #netplayDisconnect.netplay-leave-armed {
+            display: inline-flex;
+            width: auto !important;
+            min-width: 148px;
+            gap: 5px;
+            padding: 0 10px;
+        }
+
+        .netplay-leave-label {
+            display: none;
+            font-size: .75rem;
+            font-weight: 600;
+            white-space: nowrap;
+        }
+
+        #netplayDisconnect.netplay-leave-armed .netplay-leave-label {
+            display: inline;
+        }
+
+        .app-popover {
+            position: fixed;
+            z-index: 1600;
+            left: 16px;
+            bottom: calc(max(25dvh, 220px) + 78px);
+            width: min(360px, calc(100vw - 32px));
+            max-height: 48dvh;
+            padding: 12px;
+            overflow-y: auto;
+            border: 1px solid rgba(255, 255, 255, .16);
+            border-radius: 14px;
+            background: #171c26;
+            color: white;
+            box-shadow: 0 14px 40px rgba(0, 0, 0, .4);
+        }
+
+        .app-popover[hidden] {
+            display: none;
+        }
+
+        .app-popover-header,
+        .save-state-row {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .app-popover-header {
+            justify-content: space-between;
+            margin-bottom: 8px;
+        }
+
+        .save-state-row {
+            padding: 7px 0;
+            border-top: 1px solid rgba(255, 255, 255, .1);
+        }
+
+        .save-state-row-info {
+            min-width: 0;
+            flex: 1;
+        }
+
+        .save-state-row-info strong,
+        .save-state-row-info small {
+            display: block;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        #netplayPanel {
+            overflow: hidden;
+        }
+
+        #netplayPanel .card-body {
+            display: flex;
+            flex-direction: column;
+            height: 100%;
+            padding: 10px 14px;
+        }
+
+        .netplay-browser-header {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) minmax(280px, 340px);
+            align-items: center;
+            gap: 14px;
+            margin-bottom: 6px;
+        }
+
+        .netplay-room-heading {
+            display: flex;
+            min-width: 0;
+            align-items: center;
+            gap: 16px;
+        }
+
+        .netplay-room-identity {
+            display: flex;
+            min-width: 0;
+            flex: 0 1 auto;
+            flex-direction: column;
+            align-items: flex-start;
+        }
+
+        .netplay-browser-header .card-title,
+        .netplay-current-game {
+            display: block;
+            max-width: 100%;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        .netplay-current-game {
+            color: #6c757d;
+            font-size: .82rem;
+        }
+
+        .netplay-room-summary {
+            display: flex;
+            min-width: 0;
+            flex: 1 1 auto;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: flex-start;
+            gap: 6px;
+            color: #6c757d;
+            font-size: .72rem;
+        }
+
+        .netplay-room-summary[hidden] {
+            display: none;
+        }
+
+        .netplay-room-summary strong {
+            color: inherit;
+        }
+
+        .netplay-room-status {
+            min-width: 0;
+            overflow-wrap: anywhere;
+        }
+
+        .netplay-summary-pill {
+            display: inline-flex;
+            flex: 0 0 auto;
+            align-items: center;
+            gap: 4px;
+            padding: 3px 7px;
+            border: 1px solid rgba(108, 117, 125, .3);
+            border-radius: 999px;
+            background: rgba(108, 117, 125, .1);
+            text-align: left;
+            white-space: nowrap;
+        }
+
+        .netplay-browser-actions {
+            display: flex;
+            justify-content: flex-end;
+        }
+
+        .netplay-browser-layout {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) minmax(280px, 340px);
+            gap: 14px;
+            flex: 1;
+            min-height: 0;
+        }
+
+        .netplay-room-browser,
+        .netplay-room-setup {
+            min-width: 0;
+            min-height: 0;
+        }
+
+        .netplay-room-browser {
+            display: flex;
+            flex-direction: column;
+        }
+
+        .netplay-mode-row {
+            position: absolute;
+            top: 8px;
+            right: 14px;
+            width: 155px;
+        }
+
+        .netplay-server-settings {
+            position: absolute;
+            top: 9px;
+            left: 132px;
+            z-index: 2;
+            color: #747d89;
+            font-size: .72rem;
+        }
+
+        .netplay-server-settings summary {
+            cursor: pointer;
+        }
+
+        .netplay-server-settings-panel {
+            display: flex;
+            gap: 5px;
+            width: min(390px, calc(100vw - 32px));
+            margin-top: 5px;
+            padding: 7px;
+            border: 1px solid #59616d;
+            border-radius: 8px;
+            background: #171c26;
+            box-shadow: 0 8px 22px rgba(0, 0, 0, .3);
+        }
+
+        .netplay-server-row {
+            display: flex;
+            justify-content: flex-end;
+            gap: 6px;
+            margin-bottom: 4px;
+        }
+
+        #netplayDedicatedControls {
+            display: flex;
+            flex: 1;
+            flex-direction: column;
+            min-height: 0;
+        }
+
+        #netplayPanel .table-responsive {
+            max-height: none;
+            flex: 1;
+            overflow-y: auto;
+            border: 1px solid rgba(0, 0, 0, .08);
+            border-radius: 8px;
+        }
+
+        .netplay-join-id {
+            position: static;
+            width: 160px;
+            margin-top: 4px;
+            font-size: .78rem;
+        }
+
+        .netplay-room-setup {
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+            padding-left: 12px;
+            overflow: hidden;
+            border-left: 1px solid rgba(0, 0, 0, .1);
+        }
+
+        .netplay-room-policies {
+            display: flex;
+            flex-direction: column;
+            gap: 9px;
+            padding: 4px 0;
+        }
+
+        .netplay-policy-toggle {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            min-height: 1.25rem;
+            margin: 0;
+            cursor: pointer;
+            font-size: .76rem;
+        }
+
+        .netplay-policy-toggle input {
+            position: absolute;
+            opacity: 0;
+            pointer-events: none;
+        }
+
+        .netplay-toggle-track {
+            position: relative;
+            flex: 0 0 auto;
+            width: 1.8rem;
+            height: .92rem;
+            border: 1px solid #8993a1;
+            border-radius: 999px;
+            background: #c8cdd4;
+            transition: border-color .15s ease, background-color .15s ease;
+        }
+
+        .netplay-toggle-track::after {
+            position: absolute;
+            top: 1px;
+            left: 1px;
+            width: calc(.92rem - 4px);
+            height: calc(.92rem - 4px);
+            border-radius: 50%;
+            background: #fff;
+            content: '';
+            transition: transform .15s ease;
+        }
+
+        .netplay-policy-toggle input:checked + .netplay-toggle-track {
+            border-color: #3078d4;
+            background: #3f8efc;
+        }
+
+        .netplay-policy-toggle input:checked + .netplay-toggle-track::after {
+            transform: translateX(.88rem);
+        }
+
+        .netplay-policy-toggle input:focus-visible + .netplay-toggle-track {
+            box-shadow: 0 0 0 2px rgba(63, 142, 252, .2);
+        }
+
+        .netplay-policy-toggle input:disabled + .netplay-toggle-track {
+            opacity: .48;
+        }
+
+        .netplay-create-action {
+            width: 100%;
+            margin-top: auto;
+        }
+
+        .netplay-settings-grid {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) 58px;
+            gap: 10px;
+            align-items: end;
+        }
+
+        .netplay-player-count-setting,
+        #netplayMaxPlayers {
+            width: 58px;
+        }
+
+        .netplay-settings-grid label,
+        .netplay-invite-label {
+            margin: 0;
+            font-size: .72rem;
+            font-weight: 600;
+        }
+
+        .netplay-checkbox-label {
+            display: flex;
+            align-items: center;
+            gap: 5px;
+            margin: 0;
+            font-size: .76rem;
+        }
+
+        .netplay-lobby-row {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            font-size: .82rem;
+            font-weight: 600;
+        }
+
+        .netplay-lobby-row button {
+            margin-left: auto;
+        }
+
+        #netplayPanel .form-control {
+            border-color: #747b86;
+            box-shadow: none;
+        }
+
+        #netplayPanel .form-control:focus {
+            border-color: #939aa4;
+            box-shadow: 0 0 0 .12rem rgba(130, 138, 148, .2);
+        }
+
+        #netplayPanel .form-control:disabled,
+        #netplayPanel select.form-control:disabled {
+            border-color: #555c66 !important;
+            background-color: #d5d8dc !important;
+            color: #777d84 !important;
+            cursor: not-allowed;
+            opacity: .62;
+        }
+
+        [data-darkmode="true"] #netplayPanel .form-control:disabled,
+        [data-darkmode="true"] #netplayPanel select.form-control:disabled {
+            background-color: #2a2f37 !important;
+            color: #7f8791 !important;
+        }
+
+        #netplayRoomName.is-invalid {
+            border-color: #c46b72;
+        }
+
+        .netplay-player-roster {
+            display: flex;
+            flex: 1;
+            flex-direction: column;
+            min-height: 0;
+        }
+
+        .netplay-invite-copy {
+            display: inline-flex;
+            width: 100%;
+            align-items: center;
+            justify-content: center;
+            gap: 5px;
+        }
+
+        .netplay-player-list {
+            display: grid;
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 6px;
+            overflow: visible;
+        }
+
+        .netplay-player-row {
+            display: flex;
+            min-width: 0;
+            flex-direction: column;
+            gap: 5px;
+            align-items: stretch;
+            padding: 8px;
+            border: 1px solid rgba(100, 108, 120, .42);
+            border-radius: 9px;
+            background: rgba(100, 108, 120, .08);
+        }
+
+        .netplay-player-row-empty {
+            border-style: dashed;
+            opacity: .72;
+        }
+
+        .netplay-player-row-closed {
+            opacity: .42;
+        }
+
+        .netplay-join-request {
+            grid-column: span 2;
+        }
+
+        .netplay-player-slot {
+            display: grid;
+            place-items: center;
+            width: 38px;
+            height: 38px;
+            border-radius: 10px;
+            background: #3d4654;
+            color: white;
+            font-weight: 700;
+        }
+
+        .netplay-player-slot-select {
+            appearance: auto;
+            width: 100%;
+            height: 32px;
+            border: 1px solid #667181;
+            cursor: pointer;
+            padding: 0 4px;
+            text-align: center;
+        }
+
+        .netplay-player-info,
+        .netplay-player-connection {
+            min-width: 0;
+        }
+
+        .netplay-player-info strong,
+        .netplay-player-info small,
+        .netplay-player-connection strong,
+        .netplay-player-connection small {
+            display: block;
+        }
+
+        .netplay-player-info strong {
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        .netplay-player-name-line {
+            display: flex;
+            align-items: center;
+            gap: 5px;
+        }
+
+        .netplay-player-name-line strong {
+            min-width: 0;
+        }
+
+        .netplay-name-edit-button {
+            display: inline-grid;
+            flex: 0 0 auto;
+            place-items: center;
+            width: 24px;
+            height: 24px;
+            padding: 0;
+            border: 0;
+            background: transparent;
+            color: #707985;
+        }
+
+        .netplay-name-edit-button .material-icons {
+            font-size: 16px;
+        }
+
+        .netplay-inline-name-editor {
+            display: flex;
+            gap: 4px;
+            align-items: center;
+        }
+
+        .netplay-inline-name-editor .form-control {
+            min-width: 90px;
+        }
+
+        .netplay-player-connection {
+            margin-top: auto;
+            text-align: left;
+        }
+
+        .netplay-join-actions {
+            display: flex;
+            gap: 5px;
+        }
+
+        .netplay-quality-good { color: #38a169; }
+        .netplay-quality-fair { color: #b7791f; }
+        .netplay-quality-poor { color: #c53030; }
+
+        #netplayStatsBar {
+            position: absolute;
+            z-index: 12;
+            top: 12px;
+            right: 12px;
+            width: min(290px, calc(100% - 24px));
+            max-height: calc(100% - 24px);
+            padding: 8px 10px;
+            overflow-y: auto;
+            border: 1px solid rgba(255, 255, 255, .14);
+            border-radius: 10px;
+            background: rgba(15, 19, 27, .9);
+            color: #cbd3df;
+            font-size: .72rem;
+            line-height: 1.35;
+            text-align: left;
+            box-shadow: 0 8px 24px rgba(0, 0, 0, .25);
+        }
+
+        #netplayStatsBar details summary {
+            cursor: pointer;
+            color: #cbd3df;
+        }
+
+        [data-darkmode="true"] #netplayStatsBar {
+            color: #cbd3df;
+        }
+
+        [data-darkmode="true"] #netplayStatsBar details summary {
+            color: #9ea9ba;
+        }
+
+        .netplay-stats-grid {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 3px 12px;
+            padding-top: 4px;
+        }
+
+        .netplay-stats-grid span {
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        .netplay-diagnostics-actions {
+            display: flex;
+            align-items: center;
+            gap: 7px;
+            margin-top: 7px;
+        }
+
+        #netplayStatsCopyStatus {
+            color: #9ea9ba;
+            font-size: .68rem;
+        }
+
+        @media (min-width: 1180px) {
+            #netplayStatsBar {
+                width: min(290px,
+                    calc((100% - var(--emulator-width, 640px)) / 2 - 20px));
+            }
+        }
+
+        [data-darkmode="true"] .netplay-room-setup {
+            border-color: #363b45;
+        }
+
+        @media (max-width: 760px) {
+            #applicationShell {
+                grid-template-rows: minmax(0, 1fr) minmax(260px, 42dvh);
+            }
+
+            #maindiv {
+                bottom: calc(42dvh + 14px);
+                left: 10px;
+                right: 10px;
+            }
+
+            .app-action-dock {
+                gap: 5px;
+            }
+
+            .app-icon-button {
+                width: 42px !important;
+                height: 42px;
+                border-radius: 11px;
+                flex-basis: 42px;
+            }
+
+            .toolbar-server {
+                display: none;
+            }
+
+            #middleDiv {
+                display: flex;
+            }
+
+            .netplay-browser-layout {
+                grid-template-columns: minmax(0, 1fr);
+                overflow-y: auto;
+            }
+
+            .netplay-browser-header {
+                grid-template-columns: minmax(0, 1fr) auto;
+                gap: 8px;
+            }
+
+            .netplay-room-heading {
+                flex-direction: column;
+                align-items: flex-start;
+                gap: 4px;
+            }
+
+            .netplay-room-browser,
+            #netplayDedicatedControls,
+            .netplay-room-setup {
+                flex: none;
+            }
+
+            #netplayPanel .table-responsive {
+                flex: none;
+                max-height: 110px;
+            }
+
+            .netplay-room-setup {
+                margin-top: 14px;
+                padding: 8px 0 0;
+                border-top: 1px solid rgba(0, 0, 0, .1);
+                border-left: 0;
+            }
+
+            .netplay-server-row {
+                justify-content: stretch;
+            }
+
+            .netplay-mode-row {
+                position: static;
+                width: 100%;
+                margin-bottom: 5px;
+            }
+
+            .netplay-server-settings {
+                position: static;
+                margin: 0 0 5px;
+            }
+
+            .netplay-server-settings-panel {
+                width: 100%;
+            }
+
+            .netplay-join-id {
+                display: none;
+            }
+
+            .netplay-stats-grid {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+
+            .netplay-player-list {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+
+            .netplay-room-summary {
+                display: none;
+            }
+        }
+
+    </style>
+</head>
+
+<body>
+    <div id="applicationShell">
+    <div id="maindiv" class="container text-center">
+        <h1>
+            N64 Wasm
+        </h1>
+        <div id="topPanel" style="display: none;">
+
+            <div class="app-action-dock app-toolbar" aria-label="Game controls">
+                <span rv-if="data.beforeEmulatorStarted">
+                    <button id="btnPlayGame" class="btn btn-primary app-icon-button"
+                        onclick="myClass.loadRom();" rv-if="data.hasRoms"
+                        rv-disabled="data.moduleInitializing" title="Play selected ROM"
+                        aria-label="Play selected ROM"><span class="material-icons">play_arrow</span></button>
+                </span>
+                <button id="btnUploadRom" class="btn btn-primary app-icon-button"
+                    onclick="myApp.uploadBrowse()" rv-if="data.beforeEmulatorStarted"
+                    rv-disabled="data.moduleInitializing" title="Load ROM" aria-label="Load ROM">
+                    <span class="material-icons">add</span></button>
+                <button class="btn btn-primary app-icon-button" onclick="myApp.requestRomLoad()"
+                    rv-hide="data.beforeEmulatorStarted" title="Load ROM" aria-label="Load ROM">
+                    <span class="material-icons">add</span></button>
+                <button class="btn btn-primary app-icon-button" onclick="myApp.showRomLibrary()"
+                    rv-hide="data.beforeEmulatorStarted" title="Browse saved ROMs"
+                    aria-label="Browse saved ROMs">
+                    <span class="material-icons">video_library</span></button>
+                <button type="button" class="btn btn-primary app-icon-button" id="btnRemap"
+                    onclick="myApp.showRemapModal()" title="Remap Keys" aria-label="Remap keys">
+                    <span class="material-icons">gamepad</span></button>
+                <button type="button" class="btn btn-primary app-icon-button"
+                    onclick="myApp.openSaveStateManager('save')"
+                    rv-disabled="data.beforeEmulatorStarted" title="Save State" aria-label="Save state">
+                    <span class="material-icons">bookmark_add</span></button>
+                <button type="button" class="btn btn-primary app-icon-button"
+                    onclick="myApp.openSaveStateManager('load')" title="Load State" aria-label="Load state">
+                    <span class="material-icons">restore</span></button>
+                <button class="btn btn-primary app-icon-button" onclick="myApp.zoomIn()"
+                    rv-hide="data.beforeEmulatorStarted" title="Zoom In" aria-label="Zoom in">
+                    <span class="material-icons">zoom_in</span></button>
+                <button class="btn btn-primary app-icon-button" onclick="myApp.zoomOut()"
+                    rv-hide="data.beforeEmulatorStarted" title="Zoom Out" aria-label="Zoom out">
+                    <span class="material-icons">zoom_out</span></button>
+                <button class="btn btn-primary app-icon-button" onclick="myApp.fullscreen()"
+                    rv-hide="data.beforeEmulatorStarted" title="Fullscreen" aria-label="Fullscreen">
+                    <span class="material-icons">fullscreen</span></button>
+                <button class="btn btn-primary app-icon-button" onclick="myApp.showSettingsModal()"
+                    title="Settings" aria-label="Settings">
+                    <span class="material-icons">settings</span></button>
+                <div class="toolbar-rom-select" rv-if="data.beforeEmulatorStarted">
+                    <select class="form-control form-control-sm" id="romselect"
+                        aria-label="ROM">
+                        <option rv-each-rom="data.romList" rv-value="rom.url">{rom.title}</option>
+                    </select>
+                </div>
+                <div class="app-toolbar-spacer"></div>
+                <label class="toolbar-delay toolbar-volume" title="Volume">
+                    <span class="material-icons" aria-hidden="true">volume_up</span>
+                    <input class="form-control" type="range"
+                        min="0" max="100" step="1"
+                        rv-value="data.volume"
+                        oninput="myApp.setVolumeImmediately(this.value)"
+                        aria-label="Volume">
+                </label>
+                <label class="toolbar-delay" title="Netplay input delay">
+                    <span class="material-icons" aria-hidden="true">timer</span>
+                    <input id="netplayInputDelay" class="form-control form-control-sm"
+                        type="number" min="0" max="30" value="6"
+                        aria-label="Netplay input delay">
+                </label>
+                <div id="netplayServerSettings" class="toolbar-server">
+                    <span class="material-icons" aria-hidden="true">dns</span>
+                    <input id="netplayServerUrl" class="form-control form-control-sm"
+                        type="text" spellcheck="false" aria-label="Netplay server"
+                        placeholder="netplay.example.com">
+                    <button id="netplayRefreshRooms" class="btn btn-sm btn-outline-secondary"
+                        title="Refresh rooms" aria-label="Refresh rooms">
+                        <span class="material-icons">refresh</span></button>
+                </div>
+                <button id="netplayDisconnect" class="btn btn-danger app-icon-button"
+                    style="display:none" title="Leave Game" aria-label="Leave game">
+                    <span class="material-icons">exit_to_app</span>
+                    <span class="netplay-leave-label">Again to leave</span>
+                </button>
+            </div>
+
+            <!-- BEFORE LOAD -->
+            <div class="preload-options" rv-if="data.beforeEmulatorStarted">
+                <span rv-if="data.showLogin">
+                    <button class="btn btn-primary mt-4" rv-if="data.loggedIn | ev '==false'"
+                        onclick="myApp.loginModal()">Login</button>
+                    <button class="btn btn-primary mt-4" rv-if="data.loggedIn | ev '==true'"  
+                        onclick="myApp.logout()">Logout</button>
+                </span>
+
+                <div class="form-check" style="margin-top: 13px;" rv-if="data.settings.SHOWADVANCED">
+                    <label class="form-check-label" style="margin-right: 10px;">
+                        <input type="checkbox" class="form-check-input" rv-checked="data.chkAdvanced" rv-disabled="data.moduleInitializing">
+                        Advanced
+                    </label>
+                </div>
+
+                <div class="card" style="width: 18rem;margin-left: auto;margin-right: auto;margin-top: 20px;margin-bottom: 31px;" 
+                    rv-if="data.chkAdvanced">
+                    <div class="card-body">
+                        <h5 class="card-title">Advanced</h5>
+                        <h6 class="card-subtitle mb-2 text-muted">Options</h6>
+                            
+                            <button id="btnUploadEep" class="btn btn-secondary mt-4" onclick="myApp.uploadEepBrowse()">
+                                Import Save File (EEP)</button>
+                            <div rv-if="data.eepName | ev_string '.length > 0'">
+                                { data.eepName }
+                            </div>
+
+                            <button id="btnUploadSra" class="btn btn-secondary mt-4" onclick="myApp.uploadSraBrowse()">
+                                Import Save File (SRA)</button>
+                            <div rv-if="data.sraName | ev_string '.length > 0'">
+                                { data.sraName }
+                            </div>
+
+                            <button id="btnUploadFla" class="btn btn-secondary mt-4" onclick="myApp.uploadFlaBrowse()">
+                                Import Save File (FLA)</button>
+                            <div rv-if="data.flaName | ev_string '.length > 0'">
+                                { data.flaName }
+                            </div>
+
+                        <!-- <a href="#" class="card-link">Card link</a>
+                        <a href="#" class="card-link">Another link</a> -->
+                    </div>
+                </div>
+
+
+
+                <input id="file-upload-eep" type="file" />
+                <input id="file-upload-sra" type="file" />
+                <input id="file-upload-fla" type="file" />
+                <input id="file-upload" type="file" />
+
+                <!-- SAVE STATES -->
+                <div id="dbSaveStates" rv-if="data.loggedIn | ev '==true'">
+                    <button id="btnLoadRomAndSaveState" class="btn btn-primary mt-2 mb-2" onclick="myApp.loadRomAndSavestate()"
+                        rv-disabled="data.moduleInitializing">Load Savestate</button>
+                    <div class="form-group mt-2 mb-4" style="width: 300px;margin-left: auto; margin-right:auto;">
+                        <select class="form-control" id="savestateSelect">
+                            <option rv-each-item="data.n64SaveStates" rv-value="item.Name">{item.Name}</option>
+                        </select>
+                    </div>
+                </div>
+            </div>
+
+            <div rv-if="data.iosShowWarning" class="mt-4">
+                <div class="alert alert-info" role="alert">
+                    <b>NOTE: </b>On iOS 16 and above in order to improve the framerate you should disable the following: Settings -> Safari -> 
+                    Advanced -> Experimental Features -> GPU Process: WebGL. Then restart safari and it should take effect.
+                  </div>
+            </div>
+
+            <div id="dropAreaWrapper" style="margin-top:40px;"
+                rv-if="data.beforeEmulatorStarted">
+                <div id="dropArea" style="width: 150px; height: 150px; border: gray 1px solid;margin-left: auto;
+                    color: darkgrey;margin-right: auto; border-style: dashed;">
+                    <br>
+                    <br>
+                    Drag/Drop 
+                    <br>
+                    Rom File
+                </div>
+            </div>
+        </div>
+
+        <div id="lblErrorOuter" style="display: none;">
+            <div rv-if="data.lblError | ev_string '.length > 0'"
+                class="alert alert-danger mt-4" id="lblError" role="alert" 
+                rv-text="data.lblError">
+            </div>
+        </div>
+
+        <div id="mydiv" class="mt-4"></div>
+
+    </div>
+
+    <div id="middleDiv" class="text-center">
+        <!-- ID has to be canvas it's hardcoded in the EM generated .js -->
+        <div id="emptyCanvasState">
+            <div class="app-mark">N64</div>
+            <h2 id="romLibraryHeading" class="h4">Choose a game to begin</h2>
+            <p id="romLibraryIntroduction" class="mb-0">
+                Your game runs here. You can browse active netplay rooms
+                before loading a ROM.
+            </p>
+            <div id="romLibraryBackRow" class="empty-canvas-actions" hidden>
+                <button id="romLibraryBack" type="button"
+                    class="btn btn-sm btn-outline-light"
+                    onclick="myApp.hideRomLibrary()">Back to game</button>
+            </div>
+            <section id="romLibrary" class="rom-library"
+                aria-label="ROMs stored on this device">
+                <div class="rom-library-header">
+                    <strong>On this device</strong>
+                    <span id="romLibraryStatus">Loading library…</span>
+                </div>
+                <div id="romLibraryList" class="rom-library-list">
+                    <div class="rom-library-empty">Loading saved ROMs…</div>
+                </div>
+            </section>
+        </div>
+        <div id="canvasDiv" style="display: none;">
+            <canvas id="canvas" style="width: 640px;"></canvas>
+        </div>
+
+        <div id="romLoadingOverlay" hidden data-state="working"
+            aria-live="polite" aria-busy="false">
+            <div class="rom-loading-card">
+                <div class="rom-loading-spinner" aria-hidden="true"></div>
+                <h2 id="romLoadingTitle" class="h5 mb-2">Starting game</h2>
+                <div id="romLoadingMessage" class="mb-1">Loading game…</div>
+                <div id="romLoadingDetail" class="rom-loading-detail"></div>
+                <div class="progress mt-3" style="height: 7px;">
+                    <div id="romLoadingProgress"
+                        class="progress-bar progress-bar-striped progress-bar-animated"
+                        role="progressbar" style="width: 5%;"
+                        aria-valuemin="0" aria-valuemax="100" aria-valuenow="5">
+                    </div>
+                </div>
+                <div class="rom-loading-meta">
+                    <span id="romLoadingPercent">5%</span>
+                    <span id="romLoadingElapsed">0.0s elapsed</span>
+                </div>
+                <ol id="romLoadingLog" class="rom-loading-log"></ol>
+                <button id="romLoadingDismiss" type="button"
+                    class="btn btn-sm btn-outline-light mt-3" hidden
+                    onclick="myApp.dismissLoadingStatus()">Dismiss</button>
+            </div>
+        </div>
+
+        <div id="bottomPanel" rv-hide="data.beforeEmulatorStarted">
+            <!-- <div>{ data.audioSkipCount}</div> -->
+        </div>
+
+        <div id="netplayStatsBar" style="display: none;">
+            <details>
+                <summary>Connection stats</summary>
+                <div class="netplay-diagnostics-actions">
+                    <button id="netplayCopyStats" type="button"
+                        class="btn btn-sm btn-outline-light">Copy stats</button>
+                    <span id="netplayStatsCopyStatus" role="status"></span>
+                </div>
+                <div class="netplay-stats-grid">
+                    <span>Player <strong id="netplayPlayer">-</strong></span>
+                    <span>Frame <strong id="netplayFrame">0</strong></span>
+                    <span>Delay <strong id="netplayDelayDisplay">6</strong></span>
+                    <span>Save <strong id="netplaySaveStatus">local</strong></span>
+                    <span>Local hash <code id="netplayLocalHash">-</code></span>
+                    <span>Peer hashes <code id="netplayRemoteHash">-</code></span>
+                    <span>Divergences <strong id="netplayDivergences">0</strong></span>
+                    <span>Frames <strong id="netplayFramesExecuted">0</strong></span>
+                    <span>Stalls <strong id="netplayFramesStalled">0</strong></span>
+                    <span>Checks <strong id="netplayHashComparisons">0</strong></span>
+                    <span>Mismatches <strong id="netplayHashMismatches">0</strong></span>
+                    <span>Sync data <strong id="netplaySyncBytes">0</strong></span>
+                    <span>Last repair <strong id="netplayLastSyncMode">none</strong></span>
+                    <span>Full repairs <strong id="netplayFullSyncs">0</strong></span>
+                    <span>Delta repairs <strong id="netplayDeltaSyncs">0</strong></span>
+                    <span>Saved data <strong id="netplaySyncBytesAvoided">0</strong></span>
+                    <span>Restores <strong id="netplayRestoresOk">0</strong></span>
+                    <span>Failed <strong id="netplayRestoresFailed">0</strong></span>
+                    <span>Avg wait <strong id="netplayWaitAverage">0.0 ms</strong></span>
+                    <span>Max wait <strong id="netplayWaitMaximum">0.0 ms</strong></span>
+                </div>
+            </details>
+        </div>
+
+        <div id="netplayPanel" class="card" style="display: none;">
+            <div class="card-body">
+                <div class="netplay-browser-header">
+                    <div class="netplay-room-heading">
+                        <div class="netplay-room-identity">
+                            <h5 id="netplayPanelTitle" class="card-title mb-0">Matchmaking</h5>
+                            <span id="netplayGameName" class="netplay-current-game"></span>
+                        </div>
+                        <div id="netplayRoomSummary" class="netplay-room-summary" hidden>
+                            <span class="netplay-room-status">Status <strong id="netplayStatus">idle</strong></span>
+                            <span class="netplay-summary-pill">Resyncs <strong id="netplayResyncs">0</strong></span>
+                            <span class="netplay-summary-pill">Stalls <strong id="netplaySummaryStalls">0</strong></span>
+                        </div>
+                    </div>
+                    <div class="netplay-browser-actions">
+                        <button id="netplayClosePanel" type="button"
+                            class="btn btn-sm btn-secondary netplay-mobile-only"
+                            aria-label="Close netplay controls">Close</button>
+                    </div>
+                </div>
+                <div class="netplay-browser-layout">
+                    <section class="netplay-room-browser">
+                        <div id="netplayModeRow" class="netplay-mode-row">
+                            <select id="netplayMode" class="form-control form-control-sm">
+                                <option value="dedicated">Online rooms</option>
+                                <option value="serverless">Direct WebRTC</option>
+                            </select>
+                        </div>
+                        <p id="netplayIntro" class="sr-only"></p>
+                        <div id="netplayDedicatedControls">
+                            <div class="netplay-server-row">
+                                <button id="netplayFindMatch" class="btn btn-sm btn-success">Quick Match</button>
+                            </div>
+                            <div id="netplayRoomListStatus" class="small text-muted">Loading rooms…</div>
+                            <div class="table-responsive">
+                                <table class="table table-sm table-hover mb-0">
+                                    <thead><tr><th>Room</th><th>Game</th><th>Players</th><th></th></tr></thead>
+                                    <tbody id="netplayRoomList">
+                                        <tr><td colspan="4" class="text-muted text-center">Loading rooms…</td></tr>
+                                    </tbody>
+                                </table>
+                            </div>
+                            <details class="netplay-join-id">
+                                <summary>Join by ID</summary>
+                                <div class="input-group input-group-sm mt-1">
+                                    <input id="netplayRoomId" class="form-control" type="number"
+                                        min="1" step="1" inputmode="numeric" placeholder="Room ID">
+                                    <div class="input-group-append">
+                                        <button id="netplayJoinClient" class="btn btn-primary">Join</button>
+                                    </div>
+                                </div>
+                            </details>
+                        </div>
+                        <div id="netplayServerlessControls" style="display: none;">
+                            <div id="netplayDirectStatus" class="small text-muted"></div>
+                            <div id="netplayDirectDiagnostics" class="small text-monospace text-muted"></div>
+                        </div>
+                        <div id="netplayPlayerRosterView" class="netplay-player-roster" hidden>
+                            <div id="netplayInviteStatus" class="sr-only" role="status"></div>
+                            <div id="netplayPlayerRoster" class="netplay-player-list"></div>
+                            <div id="netplayLobbyHint" class="small text-muted mt-1"></div>
+                        </div>
+                    </section>
+                    <aside class="netplay-room-setup">
+                        <div class="netplay-settings-grid">
+                            <label class="netplay-room-name-setting">Room name
+                                <input id="netplayRoomName" class="form-control form-control-sm"
+                                    maxlength="32" placeholder="My Room"
+                                    aria-describedby="netplayRoomNameError">
+                                <small id="netplayRoomNameError" class="invalid-feedback">
+                                    Use letters, numbers, spaces, and underscores.
+                                </small>
+                            </label>
+                            <label class="netplay-player-count-setting">Players
+                                <select id="netplayMaxPlayers" class="form-control form-control-sm"
+                                    aria-describedby="netplayMaxPlayersError">
+                                    <option value="2" selected>2</option><option value="3">3</option><option value="4">4</option>
+                                </select>
+                                <small id="netplayMaxPlayersError" class="invalid-feedback">
+                                    A connected player would be excluded.
+                                </small>
+                            </label>
+                        </div>
+                        <div class="netplay-room-policies">
+                            <label class="netplay-policy-toggle" for="netplayRoomHidden">
+                                <span>Hidden</span>
+                                <input id="netplayRoomHidden" type="checkbox">
+                                <span class="netplay-toggle-track" aria-hidden="true"></span>
+                            </label>
+                            <label class="netplay-policy-toggle" for="netplayApprovalRequired">
+                                <span>Do Not Disturb</span>
+                                <input id="netplayApprovalRequired" type="checkbox">
+                                <span class="netplay-toggle-track" aria-hidden="true"></span>
+                            </label>
+                            <label class="netplay-policy-toggle" for="netplayWaitForFull">
+                                <span>Pause If Room Not Full</span>
+                                <input id="netplayWaitForFull" type="checkbox">
+                                <span class="netplay-toggle-track" aria-hidden="true"></span>
+                            </label>
+                        </div>
+                        <button id="netplayCopyInvite" type="button"
+                            class="btn btn-sm btn-outline-primary netplay-invite-copy" disabled
+                            title="Copy invitation link"><span class="material-icons">link</span>
+                            <span>Copy invite</span></button>
+                        <button id="netplayCreateHost"
+                            class="btn btn-sm btn-primary netplay-create-action">Create Room</button>
+                        <button id="netplayDirectHost"
+                            class="btn btn-sm btn-success netplay-create-action"
+                            style="display:none">Host Direct Game</button>
+                    </aside>
+                </div>
+            </div>
+        </div>
+        
+    </div>
+    <aside id="netplayDock" aria-label="Netplay rooms"></aside>
+    </div>
+
+    <section id="saveStateManager" class="app-popover" hidden
+        aria-label="Save state manager">
+        <div class="app-popover-header">
+            <strong id="saveStateManagerTitle">Load state</strong>
+            <button type="button" class="btn btn-sm btn-link"
+                onclick="myApp.toggleSaveStateManager(false)" aria-label="Close">×</button>
+        </div>
+        <div id="saveStateCreate" class="input-group input-group-sm mb-2">
+            <input id="saveStateName" class="form-control" maxlength="40"
+                placeholder="State name">
+            <div class="input-group-append">
+                <button class="btn btn-primary" onclick="myApp.saveManagedState()">Save</button>
+            </div>
+        </div>
+        <div id="saveStateList" class="save-state-list"></div>
+    </section>
+
+    <!-- Mobile UX -->
+    <div id="mobileButtons" style="display: none;text-align: center;padding-top: 20px;padding-bottom: 20px;">
+        <div style="margin-bottom: 10px;">
+            <button class="btn btn-success mt-2 mb-2" onclick="myApp.netplay.showPanel()">Netplay</button>
+            <button class="btn btn-primary mt-2 mb-2" onclick="myApp.requestRomLoad()">Load ROM</button>
+            <button class="btn btn-primary mt-2 mb-2" onclick="myApp.showRemapModal()">Controls</button>
+            <button class="btn btn-primary mt-2 mb-2" onclick="myApp.toggleSaveStateManager()">Save states</button>
+            <button rv-if="data.loggedIn | ev '==true'" class="btn btn-primary mt-2 mb-2" onclick="myApp.saveCloud()" >Save Cloud</button>
+            <button rv-if="data.loggedIn | ev '==true'" class="btn btn-primary mt-2 mb-2" onclick="myApp.loadCloud()" rv-disabled="data.noCloudSave">Load Cloud</button>
+        </div>
+        <span rv-if="data.showDoubleSpeed">
+            <button class="btn btn-success mt-2 mb-2" rv-if="data.doubleSpeed | ev '==true'"
+                onclick="myApp.toggleDoubleSpeed()">2x Speed</button>
+            <button class="btn btn-primary mt-2 mb-2" rv-if="data.doubleSpeed | ev '==false'"
+                onclick="myApp.toggleDoubleSpeed()">2x Speed</button>
+        </span>
+        <button type="button" class="btn btn-primary" onclick="myApp.hideMobileMenu()">
+            Hide
+        </button>
+    </div>
+    <div id="mobileDiv" style="display: none;height: 100%;">
+        <button id="mobileNetplayButton" type="button" class="btn btn-success"
+            style="display: none;">Netplay</button>
+        <div id="mobileCanvas">
+    
+        </div>
+    
+        <div id="mobileBottomPanel" style="font-size: 36px;height:100%;text-align: center!important;background: white;">
+            <table style="width: 100%;" cellpadding=0 cellspacing=0>
+                <tr>
+                    <td style="border-right: 1px solid rgb(72,72,72);width:50%;">
+                        <div id="mobileStart" class="start-z-button" rv-class-buttonhold="data.inputController.MobileStart">
+                            Start
+                        </div>
+                    </td>
+                    <td>
+                    <div id="mobileSelect" class="start-z-button" rv-class-buttonhold="data.inputController.MobileSelect">
+                        <span rv-if="data.useZasCMobile | ev '==false'">Z</span>
+                        <span rv-if="data.useZasCMobile | ev '==true'">C (Hold)</span>
+                    </div>
+                    </td>
+                </tr>
+                <tr>
+                    <td style="border-right: 1px solid rgb(72,72,72);">
+                        <div id="mobileB" class="b-a-button" rv-class-buttonhold="data.inputController.MobileB">
+                            B
+                        </div>
+                    </td>
+                    <td>
+                        <div id="mobileA" class="b-a-button" rv-class-buttonhold="data.inputController.MobileA">
+                            A
+                        </div>
+                    </td>
+                </tr>
+            </table>
+            <!-- <div style="color: lightgray;height:100%;" id="divTouchSurface">
+                <div style="padding-top: 20px;height: 800px;" id="startDiv">
+                    << Swipe to Move>>
+                </div>
+            </div> -->
+            <div style="margin-left: auto;margin-right: auto;width: 100%;height: 800px;">
+                <div id="divTouchSurface" class="touchsurface">
+                    <div style="padding-top: 20px;" id="startDiv" style="-webkit-touch-callout: none; /* iOS Safari */
+                    -webkit-user-select: none; /* Safari */
+                     -khtml-user-select: none; /* Konqueror HTML */
+                       -moz-user-select: none; /* Old versions of Firefox */
+                        -ms-user-select: none; /* Internet Explorer/Edge */
+                            user-select: none; /* Non-prefixed version, currently
+                                                  supported by Chrome, Edge, Opera and Firefox */">
+                        Virtual Joystick
+                    </div>
+                </div>
+            </div>
+    
+            <div id="menuDiv"
+                style="opacity: 0.5; background-color: rgba(243,244,244,1);width: 70px;position: absolute; top:0px;left:170px;font-size: 14px;">
+                -MENU-
+            </div>
+    
+    
+        </div>
+    </div>
+
+    <!--  Login Modal -->
+    <div class="modal fade" id="loginModal" tabindex="-1" role="dialog" aria-labelledby="loginModalLabel"
+        aria-hidden="true">
+        <div class="modal-dialog" role="document">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title" id="loginModalLabel">Login</h5>
+                    <button type="button" class="close" data-dismiss="modal" aria-label="Close">
+                        <span aria-hidden="true">&times;</span>
+                    </button>
+                </div>
+                <div class="modal-body">
+                    <div class="form-group">
+                        <label>Password</label>
+                        <input type="password" class="form-control" id="txtPassword" autocomplete="off"
+                            rv-value="data.password" onkeydown="" placeholder="Enter Password">
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-primary" onclick="myApp.loginSubmit()">Submit</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+
+    <!-- Keymapping Modal -->
+    <div class="modal fade" id="buttonsModal" tabindex="-1" role="dialog" aria-hidden="true">
+        <div class="modal-dialog" role="document">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 id="buttonsModalTitle" class="modal-title">Remap Keys</h5>
+                    <button type="button" class="close" data-dismiss="modal" aria-label="Close">
+                        <span aria-hidden="true">&times;</span>
+                    </button>
+                </div>
+                <div class="modal-body" id="modalMain" style="padding-bottom: 0;">
+                    <ul class="nav nav-tabs" rv-hide="data.remapWait">
+                        <li class="nav-item">
+                            <a class="nav-link" rv-class-active="data.remapPlayer1" style="cursor: pointer;"
+                                onclick="myApp.swapRemap('player1')">Player 1</a>
+                        </li>
+                        <li class="nav-item">
+                            <a class="nav-link" rv-class-active="data.remapOptions" style="cursor: pointer;"
+                                onclick="myApp.swapRemap('options')">Options</a>
+                        </li>
+                        <li class="nav-item">
+                            <a class="nav-link" rv-class-active="data.remapGameshark" style="cursor: pointer;"
+                                onclick="myApp.swapRemap('gameshark')">GameShark</a>
+                        </li>
+                    </ul>
+                    <div rv-if="data.remapPlayer1">
+                        <table class="table" rv-hide="data.remapWait">
+                            <thead>
+                                <tr>
+                                    <th scope="col">Button</th>
+                                    <th scope="col">Keyboard</th>
+                                    <th scope="col">Joypad</th>
+                                    <th scope="col">Remap</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr>
+                                    <th scope="row">D-Up</th>
+                                    <td>
+                                        <input rv-value="data.remappings.Mapping_Up" type="text" class="form-control"
+                                            disabled>
+                                    </td>
+                                    <td>
+                                        <input rv-value="data.remappings.Joy_Mapping_Up" type="text" class="form-control"
+                                            disabled>
+                                    </td>
+                                    <td>
+                                        <table class="regularTable">
+                                            <tr>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapKey(1)"
+                                                        class="btn btn-primary">Key</button>
+                                                </td>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapJoy(1)"
+                                                        class="btn btn-primary ml-2">Joypad</button>
+                                                </td>
+                                            </tr>
+                                        </table>
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <th scope="row">D-Down</th>
+                                    <td>
+                                        <input rv-value="data.remappings.Mapping_Down" type="text" class="form-control"
+                                            disabled>
+                                    </td>
+                                    <td>
+                                        <input rv-value="data.remappings.Joy_Mapping_Down" type="text" class="form-control"
+                                            disabled>
+                                    </td>
+                                    <td>
+                                        <table class="regularTable">
+                                            <tr>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapKey(2)"
+                                                        class="btn btn-primary">Key</button>
+                                                </td>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapJoy(2)"
+                                                        class="btn btn-primary ml-2">Joypad</button>
+                                                </td>
+                                            </tr>
+                                        </table>
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <th scope="row">D-Left</th>
+                                    <td>
+                                        <input rv-value="data.remappings.Mapping_Left" type="text" class="form-control"
+                                            disabled>
+                                    </td>
+                                    <td>
+                                        <input rv-value="data.remappings.Joy_Mapping_Left" type="text" class="form-control"
+                                            disabled>
+                                    </td>
+                                    <td>
+                                        <table class="regularTable">
+                                            <tr>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapKey(3)"
+                                                        class="btn btn-primary">Key</button>
+                                                </td>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapJoy(3)"
+                                                        class="btn btn-primary ml-2">Joypad</button>
+                                                </td>
+                                            </tr>
+                                        </table>
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <th scope="row">D-Right</th>
+                                    <td>
+                                        <input rv-value="data.remappings.Mapping_Right" type="text" class="form-control"
+                                            disabled>
+                                    </td>
+                                    <td>
+                                        <input rv-value="data.remappings.Joy_Mapping_Right" type="text" class="form-control"
+                                            disabled>
+                                    </td>
+                                    <td>
+                                        <table class="regularTable">
+                                            <tr>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapKey(4)"
+                                                        class="btn btn-primary">Key</button>
+                                                </td>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapJoy(4)"
+                                                        class="btn btn-primary ml-2">Joypad</button>
+                                                </td>
+                                            </tr>
+                                        </table>
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <th scope="row">A</th>
+                                    <td>
+                                        <input rv-value="data.remappings.Mapping_Action_A" type="text" class="form-control"
+                                            disabled>
+                                    </td>
+                                    <td>
+                                        <input rv-value="data.remappings.Joy_Mapping_Action_A" type="text"
+                                            class="form-control" disabled>
+                                    </td>
+                                    <td>
+                                        <table class="regularTable">
+                                            <tr>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapKey(5)"
+                                                        class="btn btn-primary">Key</button>
+                                                </td>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapJoy(5)"
+                                                        class="btn btn-primary ml-2">Joypad</button>
+                                                </td>
+                                            </tr>
+                                        </table>
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <th scope="row">B</th>
+                                    <td>
+                                        <input rv-value="data.remappings.Mapping_Action_B" type="text" class="form-control"
+                                            disabled>
+                                    </td>
+                                    <td>
+                                        <input rv-value="data.remappings.Joy_Mapping_Action_B" type="text"
+                                            class="form-control" disabled>
+                                    </td>
+                                    <td>
+                                        <table class="regularTable">
+                                            <tr>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapKey(6)"
+                                                        class="btn btn-primary">Key</button>
+                                                </td>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapJoy(6)"
+                                                        class="btn btn-primary ml-2">Joypad</button>
+                                                </td>
+                                            </tr>
+                                        </table>
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <th scope="row">Start</th>
+                                    <td>
+                                        <input rv-value="data.remappings.Mapping_Action_Start" type="text"
+                                            class="form-control" disabled>
+                                    </td>
+                                    <td>
+                                        <input rv-value="data.remappings.Joy_Mapping_Action_Start" type="text"
+                                            class="form-control" disabled>
+                                    </td>
+                                    <td>
+                                        <table class="regularTable">
+                                            <tr>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapKey(8)"
+                                                        class="btn btn-primary">Key</button>
+                                                </td>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapJoy(8)"
+                                                        class="btn btn-primary ml-2">Joypad</button>
+                                                </td>
+                                            </tr>
+                                        </table>
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <th scope="row">Z</th>
+                                    <td>
+                                        <input rv-value="data.remappings.Mapping_Action_Z" type="text"
+                                            class="form-control" disabled>
+                                    </td>
+                                    <td>
+                                        <input rv-value="data.remappings.Joy_Mapping_Action_Z" type="text"
+                                            class="form-control" disabled>
+                                    </td>
+                                    <td>
+                                        <table class="regularTable">
+                                            <tr>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapKey(10)"
+                                                        class="btn btn-primary">Key</button>
+                                                </td>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapJoy(10)"
+                                                        class="btn btn-primary ml-2">Joypad</button>
+                                                </td>
+                                            </tr>
+                                        </table>
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <th scope="row">L</th>
+                                    <td>
+                                        <input rv-value="data.remappings.Mapping_Action_L" type="text"
+                                            class="form-control" disabled>
+                                    </td>
+                                    <td>
+                                        <input rv-value="data.remappings.Joy_Mapping_Action_L" type="text"
+                                            class="form-control" disabled>
+                                    </td>
+                                    <td>
+                                        <table class="regularTable">
+                                            <tr>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapKey(11)"
+                                                        class="btn btn-primary">Key</button>
+                                                </td>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapJoy(11)"
+                                                        class="btn btn-primary ml-2">Joypad</button>
+                                                </td>
+                                            </tr>
+                                        </table>
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <th scope="row">R</th>
+                                    <td>
+                                        <input rv-value="data.remappings.Mapping_Action_R" type="text"
+                                            class="form-control" disabled>
+                                    </td>
+                                    <td>
+                                        <input rv-value="data.remappings.Joy_Mapping_Action_R" type="text"
+                                            class="form-control" disabled>
+                                    </td>
+                                    <td>
+                                        <table class="regularTable">
+                                            <tr>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapKey(12)"
+                                                        class="btn btn-primary">Key</button>
+                                                </td>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapJoy(12)"
+                                                        class="btn btn-primary ml-2">Joypad</button>
+                                                </td>
+                                            </tr>
+                                        </table>
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <th scope="row">Menu</th>
+                                    <td>
+                                        <input rv-value="data.remappings.Mapping_Menu" type="text"
+                                            class="form-control" disabled>
+                                    </td>
+                                    <td>
+                                        <input rv-value="data.remappings.Joy_Mapping_Menu" type="text"
+                                            class="form-control" disabled>
+                                    </td>
+                                    <td>
+                                        <table class="regularTable">
+                                            <tr>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapKey(9)"
+                                                        class="btn btn-primary">Key</button>
+                                                </td>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapJoy(9)"
+                                                        class="btn btn-primary ml-2">Joypad</button>
+                                                </td>
+                                            </tr>
+                                        </table>
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <th scope="row">CUP</th>
+                                    <td>
+                                        <input rv-value="data.remappings.Mapping_Action_CUP" type="text"
+                                            class="form-control" disabled>
+                                    </td>
+                                    <td>
+                                        
+                                    </td>
+                                    <td>
+                                        <table class="regularTable">
+                                            <tr>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapKey(13)"
+                                                        class="btn btn-primary">Key</button>
+                                                </td>
+                                                <td>
+                                                    
+                                                </td>
+                                            </tr>
+                                        </table>
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <th scope="row">CDOWN</th>
+                                    <td>
+                                        <input rv-value="data.remappings.Mapping_Action_CDOWN" type="text"
+                                            class="form-control" disabled>
+                                    </td>
+                                    <td>
+                                        
+                                    </td>
+                                    <td>
+                                        <table class="regularTable">
+                                            <tr>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapKey(14)"
+                                                        class="btn btn-primary">Key</button>
+                                                </td>
+                                                <td>
+                                                    
+                                                </td>
+                                            </tr>
+                                        </table>
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <th scope="row">CLEFT</th>
+                                    <td>
+                                        <input rv-value="data.remappings.Mapping_Action_CLEFT" type="text"
+                                            class="form-control" disabled>
+                                    </td>
+                                    <td>
+                                        
+                                    </td>
+                                    <td>
+                                        <table class="regularTable">
+                                            <tr>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapKey(15)"
+                                                        class="btn btn-primary">Key</button>
+                                                </td>
+                                                <td>
+                                                    
+                                                </td>
+                                            </tr>
+                                        </table>
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <th scope="row">CRIGHT</th>
+                                    <td>
+                                        <input rv-value="data.remappings.Mapping_Action_CRIGHT" type="text"
+                                            class="form-control" disabled>
+                                    </td>
+                                    <td>
+                                        
+                                    </td>
+                                    <td>
+                                        <table class="regularTable">
+                                            <tr>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapKey(16)"
+                                                        class="btn btn-primary">Key</button>
+                                                </td>
+                                                <td>
+                                                    
+                                                </td>
+                                            </tr>
+                                        </table>
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <th scope="row">UP</th>
+                                    <td>
+                                        <input rv-value="data.remappings.Mapping_Action_Analog_Up" type="text"
+                                            class="form-control" disabled>
+                                    </td>
+                                    <td>
+                                        
+                                    </td>
+                                    <td>
+                                        <table class="regularTable">
+                                            <tr>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapKey(17)"
+                                                        class="btn btn-primary">Key</button>
+                                                </td>
+                                                <td>
+                                                    
+                                                </td>
+                                            </tr>
+                                        </table>
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <th scope="row">DOWN</th>
+                                    <td>
+                                        <input rv-value="data.remappings.Mapping_Action_Analog_Down" type="text"
+                                            class="form-control" disabled>
+                                    </td>
+                                    <td>
+                                        
+                                    </td>
+                                    <td>
+                                        <table class="regularTable">
+                                            <tr>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapKey(18)"
+                                                        class="btn btn-primary">Key</button>
+                                                </td>
+                                                <td>
+                                                    
+                                                </td>
+                                            </tr>
+                                        </table>
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <th scope="row">LEFT</th>
+                                    <td>
+                                        <input rv-value="data.remappings.Mapping_Action_Analog_Left" type="text"
+                                            class="form-control" disabled>
+                                    </td>
+                                    <td>
+                                        
+                                    </td>
+                                    <td>
+                                        <table class="regularTable">
+                                            <tr>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapKey(19)"
+                                                        class="btn btn-primary">Key</button>
+                                                </td>
+                                                <td>
+                                                    
+                                                </td>
+                                            </tr>
+                                        </table>
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <th scope="row">RIGHT</th>
+                                    <td>
+                                        <input rv-value="data.remappings.Mapping_Action_Analog_Right" type="text"
+                                            class="form-control" disabled>
+                                    </td>
+                                    <td>
+                                        
+                                    </td>
+                                    <td>
+                                        <table class="regularTable">
+                                            <tr>
+                                                <td>
+                                                    <button type="button" onclick="myApp.btnRemapKey(20)"
+                                                        class="btn btn-primary">Key</button>
+                                                </td>
+                                                <td>
+                                                    
+                                                </td>
+                                            </tr>
+                                        </table>
+                                    </td>
+                                </tr>
+                            </tbody>
+                        </table>
+                        <div rv-if="data.remapWait">
+                            <div class="mt-4 mb-4 text-center">
+                                Please press a { data.remapMode }
+                                <br>
+                                <br>
+                                { data.inputController.Key_Last }
+                                <br>
+                            </div>
+                        </div>
+                    </div>
+                    <div rv-if="data.remapOptions">
+                        <div class="mt-4 mb-4">
+                            
+                            <div style="margin-bottom: 10px;">
+                                <div style="margin-left: 3px;">Video Plugin</div>
+                                <div style="margin-left: 20px;margin-top: 3px;">
+                                    <input type="radio" name="videoplugin" id="pluginglide" value="glide" rv-checked="data.pluginTemp">
+                                    <label for="pluginglide">Glide (Best Overall)</label><br>
+                                    <input type="radio" name="videoplugin" id="pluginrice" value="rice" rv-checked="data.pluginTemp">
+                                    <label for="pluginrice">Rice (Better for certain games: Micro Machines, Wipeout)</label><br>
+                                    <input type="radio" name="videoplugin" id="pluginangry" value="angry" rv-checked="data.pluginTemp">
+                                    <label for="pluginangry">Software Renderer (very slow but highly accurate)</label><br>
+                                </div>
+                            </div>
+
+                            <div>
+                                <label class="form-check-label" style="margin-left: 26px;">
+                                    <input type="checkbox" class="form-check-input" rv-checked="data.disableAudioSyncTemp">
+                                    Vertical Sync (improves refresh rate)
+                                </label>
+                            </div>
+
+                            <div class="mt-2">
+                                <label class="form-check-label" style="margin-left: 26px;">
+                                    <input type="checkbox" class="form-check-input" rv-checked="data.useVBOTemp">
+                                    Use Vertex Buffer Objects (local performance option)
+                                </label>
+                            </div>
+
+                            <div class="mt-2">
+                                <label class="form-check-label" style="margin-left: 26px;">
+                                    <input type="checkbox" class="form-check-input" name="darkmode" rv-checked="data.darkModeTemp">
+                                    Dark mode
+                                </label>
+                            </div>
+
+                            <div class="mt-2">
+                                <label class="form-check-label" style="margin-left: 26px;">
+                                    <input type="checkbox" class="form-check-input" rv-checked="data.showFPSTemp">
+                                    Show FPS and frame time
+                                </label>
+                            </div>
+
+                            <div class="mt-2">
+                                <label class="form-check-label" style="margin-left: 26px;">
+                                    <input type="checkbox" class="form-check-input" rv-checked="data.swapSticksTemp">
+                                    Swap Left and Right Sticks (good for goldeneye)
+                                </label>
+                            </div>
+                            <div class="mt-2">
+                                <label class="form-check-label" style="margin-left: 26px;">
+                                    <input type="checkbox" class="form-check-input"
+                                        rv-checked="data.mouseModeTemp"
+                                        onchange="myApp.setMouseModeImmediately(this.checked)">
+                                    Use mouse as analog stick
+                                </label>
+                            </div>
+                            <div class="mt-2" rv-if="data.mouseModeTemp"
+                                style="margin-left: 26px; margin-right: 12px;">
+                                <label for="mouseSensitivity" class="mb-1">
+                                    Mouse sensitivity: { data.mouseSensitivityTemp }%
+                                </label>
+                                <input id="mouseSensitivity" type="range" class="custom-range"
+                                    min="25" max="300" step="5"
+                                    rv-value="data.mouseSensitivityTemp">
+                                <small class="text-muted">
+                                    Adjusts how strongly relative mouse movement moves the N64 stick.
+                                </small>
+                            </div>
+
+                            <div class="mt-2">
+                                <label class="form-check-label" style="margin-left: 26px;">
+                                    <input id="netplayArrowAnalog" type="checkbox"
+                                        class="form-check-input">
+                                    Arrow keys as analog stick
+                                </label>
+                            </div>
+
+                            <div class="mt-2">
+                                <label class="form-check-label" style="margin-left: 26px;">
+                                    <input type="checkbox" class="form-check-input"
+                                        rv-checked="data.showDiagnosticsTemp"
+                                        onchange="myApp.setDiagnosticsImmediately(this.checked)">
+                                    Show netplay diagnostics
+                                </label>
+                            </div>
+                            
+                            <div class="mt-2">
+                                <label class="form-check-label" style="margin-left: 26px;">
+                                    <input type="checkbox" class="form-check-input" rv-checked="data.invert2PTemp">
+                                    Player 2 Invert Y-Axis
+                                </label>
+                            </div>
+                            <div class="mt-2">
+                                <label class="form-check-label" style="margin-left: 26px;">
+                                    <input type="checkbox" class="form-check-input" rv-checked="data.invert3PTemp">
+                                    Player 3 Invert Y-Axis
+                                </label>
+                            </div>
+                            <div class="mt-2">
+                                <label class="form-check-label" style="margin-left: 26px;">
+                                    <input type="checkbox" class="form-check-input" rv-checked="data.invert4PTemp">
+                                    Player 4 Invert Y-Axis
+                                </label>
+                            </div>
+
+                            <div class="mt-2">
+                                <table>
+                                    <tr>
+                                        <td>Mobile</td>
+                                        <td>
+                                            <div>
+                                                <select class="form-control" rv-value="data.settingMobileTemp" id="ddlMobile" style="margin-left: 16px;">
+                                                    <option value="Auto">Auto Detect</option>
+                                                    <option value="ForceMobile">Force Mobile</option>
+                                                    <option value="ForceDesktop">Force Desktop</option>
+                                                </select>
+                                            </div>
+                                        </td>
+                                    </tr>
+                                </table>
+                            </div>
+
+                        </div>
+                    </div>
+                    <div rv-if="data.remapGameshark">
+                        <div class="mt-4 mb-4">
+                            <table class="table" rv-hide="data.remapWait">
+                                <thead>
+                                    <tr>
+                                        <th scope="col">Active</th>
+                                        <th scope="col">Name</th>
+                                        <th scope="col">Address</th>
+                                        <th scope="col">Value</th>
+                                        <th scope="col"></th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <tr rv-each-cheat="data.cheats">
+                                        <th scope="row">
+                                            <label class="form-check-label" style="margin-left: 26px; margin-top: 5px;">
+                                                <input type="checkbox" class="form-check-input" rv-checked="cheat.active">
+                                                Active
+                                            </label>
+                                        </th>
+                                        <td>
+                                            <input rv-value="cheat.name" type="text" class="form-control" disabled>
+                                        </td>
+                                        <td>
+                                            <input rv-value="cheat.address" type="text" class="form-control" disabled>
+                                        </td>
+                                        <td>
+                                            <input rv-value="cheat.value" type="text" class="form-control" disabled>
+                                        </td>
+                                        <td style="text-align: center;">
+                                            <button type="button" class="btn btn-danger" rv-name="cheat.name" onclick="myApp.deleteCheat(this)">Delete</button>
+                                        </td>
+                                    </tr>
+                                    <tr>
+                                        <th scope="row">
+                                        </th>
+                                        <td>
+                                            <input rv-value="data.cheatName" type="text" class="form-control">
+                                        </td>
+                                        <td>
+                                            <input rv-value="data.cheatAddress" type="text" class="form-control">
+                                        </td>
+                                        <td>
+                                            <input rv-value="data.cheatValue" type="text" class="form-control">
+                                        </td>
+                                        <td style="text-align: center;">
+                                            <button type="button" class="btn btn-success" onclick="myApp.addCheat()">Add</button>
+                                        </td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+                <div class="modal-footer" style="padding-top: 10px;" rv-hide="data.remapWait">
+                    <button type="button" class="btn btn-secondary" data-dismiss="modal">Close</button>
+                    <button type="button" onclick="myApp.restoreDefaultKeymappings()" class="btn btn-primary">Restore Defaults</button>
+                    <button type="button" class="btn btn-primary" onclick="myApp.saveRemap()">Save changes</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script src="settings.js?v=11"></script>
+    <script src="romlist.js"></script>
+    <script src="netplay-dedicated.js?v=6"></script>
+    <script src="netplay-serverless.js?v=9"></script>
+    <script src="netplay.js?v=22"></script>
+    <script type="text/javascript">
+        var rando = Math.floor(Math.random() * Math.floor(100000));
+        var script = document.createElement('script');
+        script.src = 'script.js?v=' + rando;
+        document.getElementsByTagName('head')[0].appendChild(script);
+    </script>
+</body>
+
+</html>

@@ -1,0 +1,15 @@
+{
+  "name": "n64wasm-netplay-relay",
+  "version": "0.4.0",
+  "private": true,
+  "description": "Two-to-four-player lobby, relay, and optional temporary ROM cache for N64Wasm netplay",
+  "main": "netplay-relay.js",
+  "scripts": {
+    "start": "node netplay-relay.js",
+    "test": "node --test netplay-relay.test.js"
+  },
+  "license": "ISC",
+  "dependencies": {
+    "ws": "^8.18.3"
+  }
+}
