@@ -76,26 +76,12 @@ typedef config_section *config_list;
 
 /* local variables */
 static int         l_ConfigInit = 0;
-static int         l_SaveConfigOnExit = 0;
-static char       *l_DataDirOverride = NULL;
-static char       *l_ConfigDirOverride = NULL;
 static config_list l_ConfigListActive = NULL;
 static config_list l_ConfigListSaved = NULL;
 
 /* --------------- */
 /* local functions */
 /* --------------- */
-
-static int is_numeric(const char *string)
-{
-    char chTemp[16];
-    float fTemp;
-    int rval = sscanf(string, "%f%8s", &fTemp, chTemp);
-
-    /* I want to find exactly one matched input item: a number with no garbage on the end */
-    /* I use sscanf() instead of a custom loop because this routine must handle locales in which the decimal separator is not '.' */
-    return (rval == 1);
-}
 
 /* This function returns a pointer to the pointer of the requested section
  * (i.e. a pointer the next field of the previous element, or to the first node).
@@ -144,7 +130,7 @@ static config_var *config_var_create(const char *ParamName, const char *ParamHel
 {
     config_var *var = (config_var *) malloc(sizeof(config_var));
 
-    if (var == NULL || ParamName == NULL)
+    if (var == NULL)
         return NULL;
 
     memset(var, 0, sizeof(config_var));
@@ -194,9 +180,6 @@ static void append_var_to_section(config_section *section, config_var *var)
 {
     config_var *last_var;
 
-    if (section == NULL || var == NULL || section->magic != SECTION_MAGIC)
-        return;
-
     if (section->first_var == NULL)
     {
         section->first_var = var;
@@ -222,9 +205,6 @@ static void delete_var(config_var *var)
 static void delete_section(config_section *pSection)
 {
     config_var *curr_var;
-
-    if (pSection == NULL)
-        return;
 
     curr_var = pSection->first_var;
     while (curr_var != NULL)
@@ -257,9 +237,6 @@ static config_section *config_section_create(const char *ParamName)
 {
     config_section *sec;
 
-    if (ParamName == NULL)
-        return NULL;
-
     sec = (config_section *) malloc(sizeof(config_section));
     if (sec == NULL)
         return NULL;
@@ -280,10 +257,6 @@ static config_section * section_deepcopy(config_section *orig_section)
 {
     config_section *new_section;
     config_var *orig_var, *last_new_var;
-
-    /* Input validation */
-    if (orig_section == NULL)
-        return NULL;
 
     /* create and copy section struct */
     new_section = config_section_create(orig_section->name);
@@ -385,18 +358,6 @@ m64p_error ConfigShutdown(void)
     if (!l_ConfigInit)
         return M64ERR_NOT_INIT;
     l_ConfigInit = 0;
-
-    /* free any malloc'd local variables */
-    if (l_DataDirOverride != NULL)
-    {
-        free(l_DataDirOverride);
-        l_DataDirOverride = NULL;
-    }
-    if (l_ConfigDirOverride != NULL)
-    {
-        free(l_ConfigDirOverride);
-        l_ConfigDirOverride = NULL;
-    }
 
     /* free all of the memory in the 2 lists */
     delete_list(&l_ConfigListActive);
@@ -737,9 +698,6 @@ EXPORT m64p_error CALL ConfigSetParameter(m64p_handle ConfigSectionHandle, const
             if (var->val.string == NULL)
                 return M64ERR_NO_MEMORY;
             break;
-        default:
-            /* this is logically impossible because of the ParamType check at the top of this function */
-            break;
     }
 
     return M64ERR_SUCCESS;
@@ -793,9 +751,6 @@ EXPORT m64p_error CALL ConfigGetParameter(m64p_handle ConfigSectionHandle, const
             *((char *) ParamValue + MaxSize - 1) = 0;
             break;
         }
-        default:
-            /* this is logically impossible because of the ParamType check at the top of this function */
-            break;
     }
 
     return M64ERR_SUCCESS;
@@ -981,109 +936,35 @@ EXPORT m64p_error CALL ConfigSetDefaultString(m64p_handle ConfigSectionHandle, c
 }
 
 #include "libretro.h"
-extern retro_environment_t environ_cb;
 
-typedef struct { int value; const char* name; } value_pair;
-
-static int choose_value(const char* value_name, const value_pair* values)
+/* This frontend logs the option name but reads the stored core value. */
+static void log_frontend_option(const char *name)
 {
-   int i;
-   if (value_name)
+   static const struct {
+      const char *key;
+      const char *option;
+   } options[] = {
+      { "R4300Emulator", "parallel-n64-cpucore" },
+      { "ScreenWidth", "parallel-n64-screensize" },
+      { "ScreenHeight", "parallel-n64-screensize" },
+      { "DisableExtraMem", "parallel-n64-disable_expmem" },
+      { "BootDevice", "parallel-n64-boot-device" }
+   };
+   size_t i;
+   for (i = 0; i < sizeof(options) / sizeof(options[0]); ++i)
    {
-       printf("choose_value %s\n",value_name);
-
-    //   struct retro_variable var = { value_name, 0 };
-    //   environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var);
-
-    //   for (i = 0; var.value && values && values[i].name; i ++)
-    //   {
-    //      if (strcmp(values[i].name, var.value) == 0)
-    //         return values[i].value;
-    //   }
+      if (!strcmp(name, options[i].key))
+      {
+         printf("choose_value %s\n", options[i].option);
+         break;
+      }
    }
-
-   return -1;
 }
 
 EXPORT int CALL ConfigGetParamInt(m64p_handle ConfigSectionHandle, const char *ParamName)
 {
-   int i;
    config_section *section;
    config_var *var;
-   static const struct
-   {
-      const char* ParamName;
-      const char* RetroName;
-      const value_pair Values[32];
-   }   libretro_translate[] =
-   {
-      { "R4300Emulator", "parallel-n64-cpucore", { { 0, "pure_interpreter" }, { 1, "cached_interpreter" }, { 2, "dynamic_recompiler" }, { 3, "neb_dynamic_recompiler" }, { 0, 0 } } },
-      { "ScreenWidth", "parallel-n64-screensize", { 
-                                                { 320, "320x200" },
-                                                { 320, "320x240" },
-                                                { 400, "400x256" },
-                                                { 512, "512x384" },
-                                                { 640, "640x200" },
-                                                { 640, "640x350" },
-                                                { 640, "640x400" },
-                                                { 640, "640x480" },
-                                                { 800, "800x600" },
-                                                { 960, "960x720" },
-                                                { 856,  "856x480" },
-                                                { 512,  "512x256" },
-                                                { 1024, "1024x768" },
-                                                { 1280, "1280x1024" },
-                                                { 1600, "1600x1200" },
-                                                { 400, "400x300" },
-                                                { 1152, "1152x864" },
-                                                { 1280, "1280x960" },
-                                                { 1600, "1600x1024" },
-                                                { 1920, "1920x1440" },
-                                                { 2048, "2048x1536" },
-                                                { 2048, "2048x2048" },
-                                                { 0, 0 } 
-                                             }
-      },
-      { "ScreenHeight", "parallel-n64-screensize", { 
-                                                 { 200, "320x200" },
-                                                 { 240, "320x240" },
-                                                 { 256, "400x256" },
-                                                 { 384, "512x384" },
-                                                 { 200, "640x200" },
-                                                 { 350, "640x350" },
-                                                 { 400, "640x400" },
-                                                 { 480, "640x480" },
-                                                 { 600, "800x600" },
-                                                 { 720, "960x720" },
-                                                 { 480, "856x480" },
-                                                 { 256, "512x256" },
-                                                 { 768, "1024x768" },
-                                                 { 1024, "1280x1024" },
-                                                 { 1200, "1600x1200" },
-                                                 { 300, "400x300" },
-                                                 { 854, "1152x864" },
-                                                 { 960, "1280x960" },
-                                                 { 1024, "1600x1024" },
-                                                 { 1440, "1920x1440" },
-                                                 { 1536, "2048x1536" },
-                                                 { 2048, "2048x2048" },
-                                                 { 0, 0 } 
-                                              } 
-      },
-      { "DisableExtraMem", "parallel-n64-disable_expmem", {
-                                                        { 0, "enabled" },
-                                                        { 1, "disabled" },
-                                                     }
-      },
-      {
-         "BootDevice", "parallel-n64-boot-device",
-         {
-            { 0, "Default" },
-            { 1, "64DD IPL" },
-         }
-      }, 
-      { 0, 0, { {0, 0} } }
-   };
 
    if (!strcmp(ParamName, "AnisoFilter"))
 #ifdef HAVE_OPENGLES
@@ -1092,16 +973,7 @@ EXPORT int CALL ConfigGetParamInt(m64p_handle ConfigSectionHandle, const char *P
    return 1;
 #endif
 
-   for (i = 0; libretro_translate[i].ParamName; i ++)
-   {
-      if (strcmp(ParamName, libretro_translate[i].ParamName) == 0)
-      {
-         int result = choose_value(libretro_translate[i].RetroName, libretro_translate[i].Values);
-         if (result >= 0)
-            return result;
-         break;
-      }
-   }
+   log_frontend_option(ParamName);
 
    /* check input conditions */
    if (!l_ConfigInit || ConfigSectionHandle == NULL || ParamName == NULL)
@@ -1193,35 +1065,11 @@ EXPORT float CALL ConfigGetParamFloat(m64p_handle ConfigSectionHandle, const cha
 
 EXPORT int CALL ConfigGetParamBool(m64p_handle ConfigSectionHandle, const char *ParamName)
 {
-   int i;
    config_section *section;
    config_var *var;
-   static const struct
-   {
-      const char* ParamName;
-      const char* RetroName;
-      const value_pair Values[32];
-   }   libretro_translate[] =
-   {
-      { "64DD", "parallel-n64-64dd-hardware",
-         {
-            { 0, "disabled" }, { 1, "enabled" }
-         }
-      },
-      { 0, 0, { {0, 0} } }
-   };
 
-   for (i = 0; libretro_translate[i].ParamName; i ++)
-   {
-      if (strcmp(ParamName, libretro_translate[i].ParamName) == 0)
-      {
-         int result = choose_value(libretro_translate[i].RetroName, libretro_translate[i].Values);
-         if (result >= 0)
-            return result;
-         break;
-      }
-   }
-
+   if (!strcmp(ParamName, "64DD"))
+      printf("choose_value %s\n", "parallel-n64-64dd-hardware");
 
    if (!strcmp(ParamName, "DisplayListToGraphicsPlugin"))
    {

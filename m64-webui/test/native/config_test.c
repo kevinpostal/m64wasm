@@ -421,10 +421,18 @@ static void check_allocation_failures(m64p_handle core)
 
 static void check_frontend_options(m64p_handle video)
 {
-    assert(ConfigSetDefaultInt(video, "ScreenWidth", 640, NULL) == M64ERR_SUCCESS);
+    const struct { const char *name; int value; } options[] = {
+        {"ScreenWidth", 640}, {"ScreenHeight", 480}, {"R4300Emulator", 2},
+        {"DisableExtraMem", 1}, {"BootDevice", 1}, {"Unmapped", 73},
+    };
+    for (size_t i = 0; i < sizeof(options) / sizeof(*options); ++i) {
+        assert(ConfigSetDefaultInt(video, options[i].name, options[i].value, NULL) == M64ERR_SUCCESS);
+        assert(ConfigGetParamInt(video, options[i].name) == options[i].value);
+    }
     assert(ConfigSetDefaultBool(video, "64DD", 1, NULL) == M64ERR_SUCCESS);
-    assert(ConfigGetParamInt(video, "ScreenWidth") == 640);
     assert(ConfigGetParamBool(video, "64DD") == 1);
+    assert(ConfigSetParameter(video, "64DD", M64TYPE_BOOL, &(int){0}) == M64ERR_SUCCESS);
+    assert(ConfigGetParamBool(video, "64DD") == 0);
     CFG_HLE_GFX = 1;
     CFG_HLE_AUD = 0;
     assert(ConfigGetParamBool(video, "DisplayListToGraphicsPlugin") == 1);
