@@ -284,6 +284,7 @@ uint32_t netplay_get_rdram_size(void)
 const char* netplay_get_build_id(void)
 {
     return "n64wasm-netplay-v2-host-save-cached-interpreter-cxd4-3";
+    return "n64wasm-netplay-v2-host-save-cached-interpreter-cxd4-5";
 }
 
 int netplay_corrupt_rdram(void)
