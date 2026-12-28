@@ -484,7 +484,10 @@ static void MultSubBlocks(int16_t *dst, const int16_t *src1, const int16_t *src2
 
     for (i = 0; i < SUBBLOCK_SIZE; ++i) {
         int32_t v = src1[i] * src2[i];
-        dst[i] = clamp_s16(v) << shift;
+        /* Shift in unsigned arithmetic: clamp_s16(v) may be negative,
+         * and left-shifting a negative signed value is undefined.  The
+         * cast back to int16_t preserves the wrapped bit pattern. */
+        dst[i] = (int16_t)((uint32_t)(uint16_t)clamp_s16(v) << shift);
     }
 }
 

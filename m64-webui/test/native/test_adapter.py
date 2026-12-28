@@ -239,6 +239,58 @@ int main(void)
                            if 'gated' in p[4].split(':')}
             self.assertEqual(gated_edges, {'true', 'false'})
 
+    def test_whole_system_condition_skipped_but_user_operator_kept(self):
+        # glibc isspace: the whole while condition is spelled in a system
+        # header macro, so LLVM emits no branch for it. errno: the == is
+        # user code on a system macro operand, and LLVM does emit one.
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / 'usr' / 'include').mkdir(parents=True)
+            (root / 'usr' / 'include' / 'fake_ctype.h').write_text(
+                'int *fake_errno(void);\n'
+                '#define ISX(c) ((((c) & 0xff) != 0))\n'
+                '#define ERRNO_LIKE (*fake_errno())\n'
+                '#define ERRVAL 17\n')
+            code = root / 'control.c'
+            code.write_text('''#include <fake_ctype.h>
+int *fake_errno(void) { static int value; return &value; }
+int count_x(const char *s) { int n = 0; while (ISX(*s)) { n++; s++; } return n; }
+int count_y(const char *s) { int n = 0; while (*s) { n++; s++; } return n; }
+int check_errno(void) { if (ERRNO_LIKE == 0) return 1; return 0; }
+int check_errno_val(void) { if (ERRNO_LIKE == ERRVAL) return 1; return 0; }
+int main(void)
+{
+    return count_x("ab") != 2 || count_y("ab") != 2 || check_errno() != 1
+        || check_errno_val() != 0;
+}
+''')
+            system = ['-isystem', str(root / 'usr' / 'include')]
+            binary, profile, merged = root / 'unit', root / 'raw.profraw', root / 'merged.profdata'
+            subprocess.run([native._tool('clang'), '-O0', '-g', '-fcoverage-mapping',
+                            '-fprofile-instr-generate', *system, code, '-o', binary], check=True)
+            subprocess.run([binary], env=dict(os.environ, LLVM_PROFILE_FILE=str(profile)), check=True)
+            subprocess.run([native._tool('llvm-profdata'), 'merge', '-sparse', profile, '-o', merged], check=True)
+            report = json.loads(subprocess.check_output(
+                [native._tool('llvm-cov'), 'export', binary, f'-instr-profile={merged}']))['data'][0]
+            file = {Path(f['filename']).name: f for f in report['files']}[code.name]
+            ast = json.loads(subprocess.check_output(
+                [native._tool('clang'), '-fsyntax-only', '-Xclang', '-ast-dump=json', *system, code]))
+            bodies = native._ast_sites(ast, code.read_bytes(), code.name)
+            lines = code.read_text().splitlines()
+            while_line = next(i + 1 for i, l in enumerate(lines) if 'ISX' in l)
+            self.assertFalse(any(site[0] == while_line for site in bodies['count_x'][1]))
+            plain_line = next(i + 1 for i, l in enumerate(lines) if 'count_y' in l and 'while' in l)
+            self.assertTrue(any(site[0] == plain_line for site in bodies['count_y'][1]))
+            points = native._normalize_file(file, bodies, report, code.read_bytes())
+            errno_edges = {p[4].split(':')[-1] for p in points['branches']
+                           if 'check_errno' in p[4].split(':')}
+            self.assertEqual(errno_edges, {'true', 'false'})
+            # Both spelled ends in the system header (ERRVAL), yet the user
+            # == spans real tokens: the branch is emitted and kept.
+            val_edges = {p[4].split(':')[-1] for p in points['branches']
+                         if 'check_errno_val' in p[4].split(':')}
+            self.assertEqual(val_edges, {'true', 'false'})
+
 
 class MultiLineMacroExpansion(unittest.TestCase):
     def test_multiline_macro_definition_span_reconciles(self):

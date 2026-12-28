@@ -931,10 +931,17 @@ void fill_pathname_join_noext(char *out_path,
 void fill_pathname_join_delim(char *out_path, const char *dir,
       const char *path, const char delim, size_t size)
 {
+   /* strlcpy returns the untruncated length of dir, which may be
+    * >= size; only write the delimiter (and its NUL) when both fit
+    * within size. Otherwise keep the terminated truncated prefix
+    * and let strlcat append as much of path as fits. */
    size_t copied      = strlcpy(out_path, dir, size);
 
-   out_path[copied]   = delim;
-   out_path[copied+1] = '\0';
+   if (copied + 1 < size)
+   {
+      out_path[copied]   = delim;
+      out_path[copied+1] = '\0';
+   }
 
    strlcat(out_path, path, size);
 }

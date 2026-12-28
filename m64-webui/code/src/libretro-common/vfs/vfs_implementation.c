@@ -138,13 +138,15 @@ int64_t retro_vfs_file_seek_internal(libretro_vfs_implementation_file *stream, i
       /* fseek() returns error on under/overflow but 
        * allows cursor > EOF for
        read-only file descriptors. */
+      uint64_t candidate = stream->mappos;
+
       switch (whence)
       {
          case SEEK_SET:
             if (offset < 0)
                goto error;
 
-            stream->mappos = offset;
+            candidate = (uint64_t)offset;
             break;
 
          case SEEK_CUR:
@@ -152,16 +154,37 @@ int64_t retro_vfs_file_seek_internal(libretro_vfs_implementation_file *stream, i
                   (offset > 0 && stream->mappos + offset < stream->mappos))
                goto error;
 
-            stream->mappos += offset;
+            candidate = stream->mappos + (uint64_t)offset;
             break;
 
          case SEEK_END:
-            if (stream->mapsize + offset < stream->mapsize)
-               goto error;
+            if (offset < 0)
+            {
+               /* Magnitude without negating INT64_MIN. */
+               uint64_t magnitude = (uint64_t)(-(offset + 1)) + 1;
 
-            stream->mappos = stream->mapsize + offset;
+               if (magnitude > stream->mapsize)
+                  goto error;
+
+               candidate = stream->mapsize - magnitude;
+            }
+            else
+            {
+               if (stream->mapsize + (uint64_t)offset < stream->mapsize)
+                  goto error;
+
+               candidate = stream->mapsize + (uint64_t)offset;
+            }
             break;
       }
+      /* Positions are reported through int64_t (seek return and
+       * tell), so anything above INT64_MAX would read back as a
+       * negative value indistinguishable from an error. Reject it
+       * and leave mappos unchanged. */
+      if (candidate > (uint64_t)INT64_MAX)
+         goto error;
+
+      stream->mappos = candidate;
       return stream->mappos;
    }
 #endif
@@ -237,9 +260,7 @@ libretro_vfs_implementation_file *retro_vfs_file_open_impl(const char *path, uns
          mode_str = "wb";
 
          flags    = O_WRONLY | O_CREAT | O_TRUNC;
-#ifndef _WIN32
-         flags   |= S_IRUSR | S_IWUSR;
-#else
+#ifdef _WIN32
          flags   |= O_BINARY;
 #endif
          break;
@@ -248,9 +269,7 @@ libretro_vfs_implementation_file *retro_vfs_file_open_impl(const char *path, uns
          mode_str = "w+b";
 
          flags    = O_RDWR | O_CREAT | O_TRUNC;
-#ifndef _WIN32
-         flags   |= S_IRUSR | S_IWUSR;
-#else
+#ifdef _WIN32
          flags   |= O_BINARY;
 #endif
          break;
@@ -260,9 +279,7 @@ libretro_vfs_implementation_file *retro_vfs_file_open_impl(const char *path, uns
          mode_str = "r+b";
 
          flags    = O_RDWR;
-#ifndef _WIN32
-         flags   |= S_IRUSR | S_IWUSR;
-#else
+#ifdef _WIN32
          flags   |= O_BINARY;
 #endif
          break;
@@ -297,17 +314,17 @@ libretro_vfs_implementation_file *retro_vfs_file_open_impl(const char *path, uns
 #if defined(_WIN32) && !defined(_XBOX)
 #if defined(LEGACY_WIN32)
       char *path_local    = utf8_to_local_string_alloc(path);
-      stream->fd          = open(path_local, flags, 0);
+      stream->fd          = open(path_local, flags, 0666);
       if (path_local)
          free(path_local);
 #else
       wchar_t * path_wide = utf8_to_utf16_string_alloc(path);
-      stream->fd          = _wopen(path_wide, flags, 0);
+      stream->fd          = _wopen(path_wide, flags, 0666);
       if (path_wide)
          free(path_wide);
 #endif
 #else
-      stream->fd = open(path, flags, 0);
+      stream->fd = open(path, flags, 0666);
 #endif
 
       if (stream->fd == -1)
@@ -318,7 +335,10 @@ libretro_vfs_implementation_file *retro_vfs_file_open_impl(const char *path, uns
       {
          stream->mappos  = 0;
          stream->mapped  = NULL;
-         stream->mapsize = retro_vfs_file_seek_internal(stream, 0, SEEK_END);
+         retro_vfs_file_seek_internal(stream, 0, SEEK_END);
+         /* seek_internal returns a status, not the position, on the
+          * unbuffered path; the size is the tell position at EOF. */
+         stream->mapsize = (uint64_t)retro_vfs_file_tell_impl(stream);
 
          if (stream->mapsize == (uint64_t)-1)
             goto error;
@@ -383,6 +403,8 @@ int retro_vfs_file_close_impl(libretro_vfs_implementation_file *stream)
 
 int retro_vfs_file_error_impl(libretro_vfs_implementation_file *stream)
 {
+   if (!stream || !stream->fp)
+      return 0;
    return ferror(stream->fp);
 }
 
@@ -413,14 +435,16 @@ int64_t retro_vfs_file_tell_impl(libretro_vfs_implementation_file *stream)
       return stream->mappos;
 #endif
 #ifdef _WIN32
-   if (_lseek(stream->fd, 0, SEEK_CUR) < 0)
-      return -1;
+   {
+      int64_t pos = (int64_t)_lseek(stream->fd, 0, SEEK_CUR);
+      return pos < 0 ? -1 : pos;
+   }
 #else
-   if (lseek(stream->fd, 0, SEEK_CUR) < 0)
-      return -1;
+   {
+      int64_t pos = (int64_t)lseek(stream->fd, 0, SEEK_CUR);
+      return pos < 0 ? -1 : pos;
+   }
 #endif
-
-   return 0;
 }
 
 int64_t retro_vfs_file_seek_impl(libretro_vfs_implementation_file *stream, int64_t offset, int seek_position)
@@ -501,6 +525,8 @@ int retro_vfs_file_flush_impl(libretro_vfs_implementation_file *stream)
 {
    if (!stream)
       return -1;
+   if (!stream->fp)
+      return 0;
    return fflush(stream->fp)==0 ? 0 : -1;
 }
 

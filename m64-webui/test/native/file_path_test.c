@@ -387,6 +387,46 @@ int main(void)
     fill_pathname_join_delim(out, "", "b", ':', sizeof(out));
     expect_str(out, ":b");
 
+    /* Truncation regressions: strlcpy's untruncated return must never
+     * be used as a write index. An adjacent canary catches any write
+     * past the advertised 8-byte slot. */
+    {
+        struct join_slot { char buf[8]; char canary[8]; } slot;
+        const char *dirs[] = {
+            "123456",             /* length size-2: delim + NUL fit */
+            "1234567",            /* length size-1: no room for delim */
+            "123456789012345678"  /* length size+10: prefix truncates */
+        };
+        const char *want[] = { "123456:", "1234567", "1234567" };
+
+        for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+            memset(&slot, 0x5a, sizeof(slot));
+            fill_pathname_join_delim(slot.buf, dirs[i], "file", ':',
+                                     sizeof(slot.buf));
+            expect_str(slot.buf, want[i]);
+            for (size_t j = 0; j < sizeof(slot.canary); j++)
+                assert(slot.canary[j] == 0x5a);
+        }
+
+        /* size 0 and 1 write nothing past (or into) the slot. */
+        memset(&slot, 0x5a, sizeof(slot));
+        fill_pathname_join_delim(slot.buf, "dir", "file", ':', 0);
+        for (size_t j = 0; j < sizeof(slot); j++)
+            assert(((char *)&slot)[j] == 0x5a);
+        fill_pathname_join_delim(slot.buf, "dir", "file", ':', 1);
+        assert(slot.buf[0] == '\0');
+        for (size_t j = 1; j < sizeof(slot); j++)
+            assert(((char *)&slot)[j] == 0x5a);
+
+        /* The concat variant inherits the same truncation. */
+        memset(&slot, 0x5a, sizeof(slot));
+        fill_pathname_join_delim_concat(slot.buf, "1234567", "file", ':',
+                                        ".bak", sizeof(slot.buf));
+        expect_str(slot.buf, "1234567");
+        for (size_t j = 0; j < sizeof(slot.canary); j++)
+            assert(slot.canary[j] == 0x5a);
+    }
+
     fill_pathname_join_delim_concat(out, "/a", "b", ':', ".bak", sizeof(out));
     expect_str(out, "/a:b.bak");
 

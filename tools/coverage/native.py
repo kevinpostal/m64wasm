@@ -210,6 +210,19 @@ def _ast_sites(ast, source, path):
         spelling = node.get("range", {}).get("begin", {}).get("spellingLoc", {}).get("file", "")
         return "/usr/include/" in spelling
 
+    def system_condition(node):
+        # True only when the whole spelled range is in a system header
+        # and the expansion collapses to the macro-name token (glibc
+        # isspace): a user operator on system macro operands
+        # (errno == EEXIST) spans real user tokens and keeps its branch.
+        range_ = node.get("range", {})
+        if not all("/usr/include/" in range_.get(end, {}).get("spellingLoc", {}).get("file", "")
+                   for end in ("begin", "end")):
+            return False
+        begin = range_["begin"].get("expansionLoc", range_["begin"])
+        end = range_["end"].get("expansionLoc", range_["end"])
+        return end["offset"] + end.get("tokLen", 1) - begin["offset"] == begin.get("tokLen", 1)
+
     def decisions(node):
         if system_spelling(node):
             return
@@ -252,7 +265,10 @@ def _ast_sites(ast, source, path):
                 yield from conditions(child)
         elif node["kind"] == "ParenExpr" and node["inner"][0].get("opcode") in ("&&", "||"):
             yield from conditions(node["inner"][0])
-        else:
+        elif not system_condition(node):
+            # A condition spelled entirely inside a system macro (glibc
+            # isspace/isgraph) gets no LLVM branch; its span collapses to
+            # the macro name at the call site.
             yield span(node)
 
     bodies = {}

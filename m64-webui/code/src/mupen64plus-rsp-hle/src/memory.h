@@ -81,8 +81,8 @@ void store_u32(unsigned char* buffer, unsigned address, const uint32_t* src, siz
 #define store_u32(buffer, address, src, count)  memcpy(u32((buffer), (address)), (src), (count) * sizeof(uint32_t))
 
 /* convenient functions for DMEM access */
-#define dmem_u8(hle, address)    (u8((hle)->dmem,  (address) & 0xFFF)
-#define dmem_u16(hle, address)   (u16((hle)->dmem, (address) & 0xfff);
+#define dmem_u8(hle, address)    (u8((hle)->dmem,  (address) & 0xFFF))
+#define dmem_u16(hle, address)   (u16((hle)->dmem, (address) & 0xfff))
 #define dmem_u32(hle, address)   (u32((hle)->dmem, (address) & 0xfff))
 #define dmem_load_u8(hle, dst, address, count)  load_u8((dst),  (hle)->dmem, (address) & 0xfff, (count))
 #define dmem_load_u16(hle, dst, address, count)  load_u16((dst), (hle)->dmem, (address) & 0xfff, (count))
@@ -98,7 +98,6 @@ void store_u32(unsigned char* buffer, unsigned address, const uint32_t* src, siz
 #define dram_load_u8(hle, dst, address, count)   load_u8((dst), (hle)->dram, (address) & 0xffffff, (count))
 #define dram_load_u16(hle, dst, address, count)  load_u16((dst), (hle)->dram, (address) & 0xffffff, (count))
 #define dram_load_u32(hle, dst, address, count)  load_u32((dst), (hle)->dram, (address) & 0xffffff, (count))
-#define dram_store_u8(hle, src, address, count)  store_u8((hle)->dram,  (address) & 0xffffff, (src), (count))
 #define dram_store_u16(hle, src, address, count) store_u16((hle)->dram, (address) & 0xffffff, (src), (count))
 #define dram_store_u32(hle, src, address, count) store_u32((hle)->dram, (address) & 0xffffff, (src), (count))
 

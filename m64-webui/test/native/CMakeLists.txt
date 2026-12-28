@@ -173,3 +173,22 @@ target_compile_options(sinc_resampler PRIVATE
 if(NOT TEST_SSE2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|i.86)$")
     target_compile_options(sinc_resampler PRIVATE -U__SSE__ -U__AVX__)
 endif()
+native_unit(vfs_implementation "${src}/libretro-common/vfs/vfs_implementation.c")
+native_unit(stdstring "${src}/libretro-common/string/stdstring.c")
+target_sources(stdstring_test PRIVATE "${src}/libretro-common/encodings/encoding_utf.c"
+    "${src}/libretro-common/compat/compat_strl.c")
+native_unit(config_file_userdata "${src}/libretro-common/file/config_file_userdata.c")
+target_sources(config_file_userdata_test PRIVATE
+    "${src}/libretro-common/file/config_file.c"
+    "${src}/libretro-common/file/file_path.c"
+    "${src}/libretro-common/streams/file_stream.c"
+    "${src}/libretro-common/vfs/vfs_implementation.c"
+    "${src}/libretro-common/lists/string_list.c"
+    "${src}/libretro-common/compat/compat_strl.c"
+    "${src}/libretro-common/compat/compat_strcasestr.c")
+set(hle "${src}/mupen64plus-rsp-hle/src")
+native_unit(hle_memory "${hle}/hle_memory.c")
+target_include_directories(hle_memory PUBLIC "${hle}")
+native_unit(jpeg "${hle}/jpeg.c")
+target_include_directories(jpeg PUBLIC "${hle}")
+target_sources(jpeg_test PRIVATE "${hle}/hle_memory.c")
