@@ -270,7 +270,9 @@ test('Enter refreshes the relay or joins the typed room; Escape cancels only an 
     assert.equal(list.endpoint, 'https://second.invalid/netplay');
     oldClose();
     list.open();
-    assert.equal(list.messages('room_list_request').length, 1);
+    press(server, 'Enter');
+    assert.equal(sockets.at(-1), list);
+    assert.equal(list.messages('room_list_request').length, 2);
     list.receive('room_list', { rooms: [] });
     assert.match(el('RoomList').textContent, /Quick Match/);
     id.value = String(room);
@@ -317,6 +319,25 @@ test('room refresh follows the focused room across reordering and locks the list
     assert.match(n.connectionStatsText(), /Room: Coop/);
     n.disconnect(true);
     assert.equal(join().disabled, false);
+});
+
+test('a room removed during a click cannot start a join from the old row', async t => {
+    const { n, load, sockets, el, failures } = fixture(t);
+    await load();
+    n.showPanel();
+    const list = sockets[0];
+    list.open();
+    list.receive('room_list', { rooms: [{ room, players: 1, max_players: 2, rom_hash: romHash }] });
+    const join = el('RoomList').querySelector('button');
+    // The click still bubbles to the table after a refresh detaches its target.
+    join.addEventListener('click', () => list.receive('room_list', { rooms: [] }), { once: true });
+    join.click();
+    await Promise.resolve();
+    assert.match(el('RoomList').textContent, /No open rooms/);
+    assert.equal(n.transport, null);
+    assert.equal(n.joinProgressActive, false);
+    assert.equal(list.readyState, 1);
+    assert.deepEqual(failures, []);
 });
 
 test('an interrupted match stays paused without polling the room browser again', async t => {
@@ -449,6 +470,18 @@ test('copy actions publish the current invitation or diagnostics, cleaning up fa
     assert.equal(el('StatsCopyStatus').textContent, 'Copy failed.');
 });
 
+test('copied diagnostics retain the match state after the status widgets are removed', async t => {
+    const { n, peer, el } = await running(t, 'client');
+    for (const id of ['Status', 'StatsBar', 'DirectDiagnostics'])
+        el(id).remove();
+    peer.receive('pause', { player: 1 });
+    let copied;
+    navigator.clipboard = { writeText: async text => { copied = text; } };
+    await n.copyConnectionStats();
+    assert.match(copied, /^Status: resynchronizing$/m);
+    assert.match(copied, /^Player: 2$/m);
+});
+
 test('room controls debounce edits, reject excluded slots and publish only valid settings', async t => {
     const { n, peer, el, tick, app, inject } = await lobby(t, 'host', [1, 3]);
     const warnings = [];
@@ -570,7 +603,9 @@ test('a late checkpoint quorum cannot roll the host back or announce an older ba
 test('leave confirmation expires and a second deliberate click restores local play', async t => {
     const { n, peer, el, enabled, tick } = await lobby(t);
     const leave = el('Disconnect');
+    leave.querySelector('.material-icons').remove();
     leave.click();
+    assert.equal(leave.getAttribute('aria-label'), 'Click again to leave the game');
     n.showLeaveConfirmation();
     tick(649);
     assert.equal(leave.disabled, true);
@@ -714,7 +749,7 @@ test('room ROM changes fail closed when verification, upload or direct-transfer 
 });
 
 test('a shared ROM switch stays paused until every current player confirms the same ROM', async t => {
-    const { n, peer, app, inject, loads } = await running(t);
+    const { n, peer, app, inject, loads, el } = await running(t);
     peer.receive('rom_ready', { player: 2, rom_hash: '' });
     assert.equal(n.state, 'running');
     assert.deepEqual(peer.messages('room_restart'), []);
@@ -744,6 +779,12 @@ test('a shared ROM switch stays paused until every current player confirms the s
     assert.equal(n.state, 'handshaking');
     assert.equal(peer.sent.at(-1).rom_hash, newHash);
     assert.equal(n.inputs.size, 0);
+    // Quality can arrive before the coordinator refreshes the names.
+    peer.receive('quality_report', { player: 2, rtt_ms: 57, jitter_ms: 1 });
+    const row = el('PlayerRoster').querySelector('[data-netplay-player="2"]');
+    assert.equal(row.querySelector('strong').textContent, 'Player_2');
+    assert.equal(row.querySelector('select').getAttribute('aria-label'), 'Move Player 2 to another slot');
+    assert.match(row.textContent, /57 ms/);
 });
 
 test('a client verifies cached and fetched replacements before acknowledging a lobby restart', async t => {
@@ -771,6 +812,8 @@ test('a client verifies cached and fetched replacements before acknowledging a l
     assert.deepEqual(peer.messages('rom_ready'), []);
     n.onEmulatorReplaced();
     assert.deepEqual(peer.sent.at(-1), { type: 'rom_ready', rom_hash: romHash });
+    n.maybeRestartRoomAfterRomChange();
+    assert.deepEqual(peer.messages('room_restart'), []);
     peer.receive('room_restart', { room: 12, rom_hash: romHash });
     peer.receive('room_restart', { room, rom_hash: digest('') });
     assert.equal(n.state, 'switching_rom');
@@ -826,10 +869,14 @@ test('a failed direct offer update does not publish the replacement to the room'
     await n.startDirectHost();
     const peer = n.transport;
     peer.receive('room_join', { room: 1, role: 'host', player: 1, player_slots: [1, 2] });
-    peer.updateRom = () => { throw new window.DOMException('', 'QuotaExceededError'); };
-    await n.changeRoomRom(Uint8Array.of(1, 2), 'New.z64');
-    assert.match(failures[0], /Could not change the room ROM: QuotaExceededError/);
-    assert.deepEqual(peer.messages('room_rom_change'), []);
+    for (const reason of [new window.DOMException('', 'QuotaExceededError'), null]) {
+        peer.updateRom = () => { throw reason; };
+        await n.changeRoomRom(Uint8Array.of(1, 2), 'New.z64');
+        assert.match(failures.shift(), reason ?
+            /Could not change the room ROM: QuotaExceededError/ : /Could not change the room ROM/);
+        assert.equal(n.pendingRoomRomBytes, null);
+        assert.deepEqual(peer.messages('room_rom_change'), []);
+    }
 });
 
 test('a direct client defers attaching until the transferred ROM and emulator are ready', async t => {
@@ -963,6 +1010,42 @@ test('a loaded matching ROM joins directly while a different hash or declined se
     assert.deepEqual(loads, []);
 });
 
+test('a receive-only peer can use a direct transfer that completes before the cache lookup', async t => {
+    const { n, app, direct, loads } = fixture(t);
+    const cache = Promise.withResolvers();
+    const checking = Promise.withResolvers();
+    app.getCachedRomByHash = hash => {
+        checking.resolve(hash);
+        return cache.promise;
+    };
+    const create = direct.createClient;
+    direct.createClient = async options => {
+        const peer = await create(options);
+        peer.updateRom = undefined;
+        return peer;
+    };
+    await n.joinDirectInvitation(invitation);
+    const first = n.pendingDirectTransport;
+    const pending = direct.client.onromoffer(offer);
+    assert.equal(await checking.promise, romHash);
+    await direct.client.onrom(rom, offer);
+    assert.deepEqual(loads, [rom]);
+    await n.prepareCompatibility(loads[0]);
+    n.onEmulatorLoaded();
+    cache.resolve(null);
+    await pending;
+    assert.equal(first.requested, undefined);
+    assert.equal(first.sent[0].room, 1);
+    n.disconnect(true);
+
+    await n.joinDirectInvitation(invitation);
+    const second = n.pendingDirectTransport;
+    await direct.client.onromoffer(offer);
+    assert.equal(second.requested, undefined);
+    assert.equal(second.sent[0].room, 1);
+    assert.deepEqual(loads, [rom]);
+});
+
 test('a busy emulator, invalid transfer and mismatched cached ROM cannot attach a direct peer', async t => {
     const { n, direct, app, loads, failures } = fixture(t);
     app.beginRomLoad = () => false;
@@ -1034,23 +1117,39 @@ test('signaling permission failures without a message include the browser error 
     assert.equal(n.transport, null);
 });
 
+test('signaling rejected without a reason still identifies the failed action and releases the join', async t => {
+    const { n, app, direct, failures, load, el } = fixture(t);
+    await load();
+    direct.createHost = direct.createClient = () => Promise.reject();
+    await n.startDirectHost();
+    assert.match(app.rivetsData.lblError, /Could not create the direct room/);
+    assert.equal(n.transport, null);
+    await n.joinDirectInvitation(invitation);
+    assert.match(failures[0][1], /Could not join the direct invitation/);
+    assert.equal(n.state, 'idle');
+    assert.equal(el('DirectHost').disabled, false);
+});
+
 test('a runtime abort while replacing a game never acknowledges the new ROM', async t => {
     const { n, app, failures, load } = fixture(t);
     await load();
-    app.LoadEmulator = () => Promise.reject('runtime aborted');
     for (const mode of ['dedicated', 'serverless']) {
         const peer = new Peer(mode);
         n.beginTransportSession('client', peer, room);
         peer.open();
         peer.receive('room_join', { room, player: 2, role: 'client', player_slots: [1, 2] });
         app.getCachedRomByHash = async () => mode === 'dedicated' ? { bytes: rom } : null;
-        await n.onRoomRomChange(offer);
-        if (mode === 'serverless') {
-            assert.equal(peer.requested, true);
-            await n.handleDirectRom(peer, rom, offer);
+        for (const reason of ['runtime aborted', undefined]) {
+            app.LoadEmulator = () => Promise.reject(reason);
+            await n.onRoomRomChange(offer);
+            if (mode === 'serverless') {
+                assert.equal(peer.requested, true);
+                await n.handleDirectRom(peer, rom, offer);
+            }
+            assert.match(failures.shift(), reason ?
+                /Could not load the room’s new game: runtime aborted/ : /Could not load the room’s new game/);
+            assert.deepEqual(peer.messages('rom_ready'), []);
         }
-        assert.match(failures.pop(), /Could not load the room’s new game: runtime aborted/);
-        assert.deepEqual(peer.messages('rom_ready'), []);
         n.disconnect(true);
     }
 });
@@ -1137,14 +1236,18 @@ test('a late bootstrap error after losing a direct lobby cannot replace the disc
 
 test('an emulator abort during direct transfer closes the peer and preserves the runtime reason', async t => {
     const { n, app, direct, failures } = fixture(t);
-    app.LoadEmulator = () => Promise.reject('runtime aborted');
-    await n.joinDirectInvitation(invitation);
-    const peer = n.pendingDirectTransport;
-    await direct.client.onromoffer(offer);
-    await direct.client.onrom(rom, offer);
-    assert.equal(peer.readyState, 3);
-    assert.equal(n.transport, null);
-    assert.match(failures[0], /Could not load the direct host ROM: runtime aborted/);
+    for (const reason of ['runtime aborted', undefined]) {
+        app.LoadEmulator = () => Promise.reject(reason);
+        await n.joinDirectInvitation(invitation);
+        const peer = n.pendingDirectTransport;
+        await direct.client.onromoffer(offer);
+        await direct.client.onrom(rom, offer);
+        assert.equal(peer.readyState, 3);
+        assert.equal(n.transport, null);
+        assert.match(failures.shift(), reason ?
+            /Could not load the direct host ROM: runtime aborted/ : /Could not load the direct host ROM/);
+        n.cancelPendingRomJoin();
+    }
 });
 
 test('a cached direct offer times out cleanly when the emulator never initializes', async t => {
@@ -1166,10 +1269,12 @@ test('a cached direct offer times out cleanly when the emulator never initialize
 
 test('direct bootstrap errors without a browser diagnostic still offer a dedicated alternative', async t => {
     const { n, direct, failures } = fixture(t);
-    await n.joinDirectInvitation(invitation);
-    direct.client.onerror(new window.Event('error'));
-    assert.match(failures[0][1], /no direct path could be established\. Use dedicated netplay/);
-    assert.equal(n.state, 'idle');
+    for (const event of [new window.Event('error'), undefined]) {
+        await n.joinDirectInvitation(invitation);
+        direct.client.onerror(event);
+        assert.match(failures.shift()[1], /no direct path could be established\. Use dedicated netplay/);
+        assert.equal(n.state, 'idle');
+    }
 });
 
 test('a direct host cannot attach with a missing offer or missing ROM metadata', async t => {
@@ -1409,6 +1514,36 @@ test('direct compatibility restart needs no dedicated invitation and leaving res
     n.disconnect(true);
     assert.equal(app.rivetsData.pluginTemp, 'glide');
     assert.deepEqual(app.rivetsData.cheats, []);
+});
+
+test('a room omitting its cheat list can still negotiate video before local cheats are available', async t => {
+    const { n, app } = fixture(t);
+    delete app.rivetsData.cheats;
+    delete app.saveCheats;
+    const target = n.compatibilityHello();
+    target.config.gfx_plugin = 'rice';
+    delete target.config.cheats;
+    window.confirm = () => true;
+    assert.equal(await n.ensureRoomCompatibility({ match_key: JSON.stringify(target) }), true);
+    const { config } = n.compatibilityHello();
+    assert.equal(config.gfx_plugin, 'rice');
+    assert.deepEqual(config.cheats, []);
+});
+
+test('temporary settings restore the negotiated delay without a mounted input or cheat persistence', async t => {
+    const { n, app, el } = fixture(t);
+    delete app.saveCheats;
+    el('InputDelay').remove();
+    n.applyNegotiatedInputDelay(9);
+    const target = n.compatibilityHello();
+    target.config.cheats = [{ address: 1, value: 2 }];
+    window.confirm = () => true;
+    assert.equal(await n.ensureRoomCompatibility({ match_key: JSON.stringify(target) }), true);
+    assert.equal(app.rivetsData.cheats[0].active, true);
+    n.applyNegotiatedInputDelay(18);
+    assert.equal(n.restoreTemporaryCompatibilitySettings(), true);
+    assert.deepEqual(app.rivetsData.cheats, []);
+    assert.equal(n.compatibilityHello().config.input_delay, 9);
 });
 
 test('storage denial, malformed snapshots and malformed match keys never inject settings', t => {
@@ -1887,11 +2022,15 @@ test('transport errors surface the right failure and abnormal join closes restor
     await n.connectDedicated('client', room);
     n.transport.onclose({ code: 1013, reason: 'capacity' });
     assert.match(failures[0][1], /1013.*capacity/);
+    await n.connectDedicated('client', room);
+    n.transport.onclose();
+    assert.match(failures[1][1], /connection closed before the match finished joining\.$/);
     assert.equal(n.state, 'idle');
     assert.equal(el('CreateHost').disabled, false);
     for (const [mode, event, reason] of [
         ['dedicated', { error: new Error('offline') }, /WebSocket transport error: offline/],
         ['dedicated', {}, /WebSocket transport error\./],
+        ['dedicated', undefined, /WebSocket transport error\./],
         ['serverless', {}, /WebRTC transport error/]
     ]) {
         const peer = new Peer(mode);
@@ -2173,18 +2312,21 @@ test('compressed host snapshots advertise the wire size, and a bad frame cannot 
     assert.deepEqual(peer.messages('resume'), []);
 });
 
-test('a compressor rejection reports the cause without sending a state preface or starting play', async t => {
-    const { n, peer, inject, app } = await started(t);
-    const failure = Promise.withResolvers();
-    app.failLoadingStatus = (_, message) => failure.resolve(message);
-    inject('n64ServerlessCompress', () => Promise.reject('codec unavailable'));
-    compatible(peer, 2);
-    assert.match(await failure.promise, /initial state transfer: codec unavailable/);
-    assert.equal(n.state, 'error');
-    assert.deepEqual(peer.messages('state_transfer_start'), []);
-    assert.deepEqual(peer.sent.filter(ArrayBuffer.isView), []);
-    assert.deepEqual(peer.messages('resume'), []);
-});
+for (const reason of ['codec unavailable', undefined]) {
+    test(`a compressor rejection ${reason ? 'with' : 'without'} details stops the initial transfer`, async t => {
+        const { n, peer, inject, app } = await started(t);
+        const failure = Promise.withResolvers();
+        app.failLoadingStatus = (_, message) => failure.resolve(message);
+        inject('n64ServerlessCompress', () => Promise.reject(reason));
+        compatible(peer, 2);
+        assert.match(await failure.promise, reason ?
+            /initial state transfer: codec unavailable/ : /Could not prepare the initial state transfer/);
+        assert.equal(n.state, 'error');
+        assert.deepEqual(peer.messages('state_transfer_start'), []);
+        assert.deepEqual(peer.sent.filter(ArrayBuffer.isView), []);
+        assert.deepEqual(peer.messages('resume'), []);
+    });
+}
 
 test('a disconnect while compressing a snapshot never publishes to the closed peer', async t => {
     const { n, peer, inject } = await started(t);
@@ -2301,6 +2443,37 @@ test('invalid fields and runaway future frames stop lockstep without queuing inp
         assert.equal(n.inputs.get(0)[2], null);
         assert.deepEqual([...n.inputs.keys()], [0, 1]);
     }
+});
+
+test('a client retries the original sample on its own port while waiting for the host', async t => {
+    const { peer, animate, core, ports, frames, tick, el } = await running(t, 'client');
+    el('ArrowAnalog').remove();
+    const send = peer.send.bind(peer);
+    let blocked = true;
+    peer.send = data => {
+        if (blocked && JSON.parse(data).type === 'input') {
+            blocked = false;
+            throw new Error('send queue full');
+        }
+        send(data);
+    };
+    animate();
+    assert.deepEqual(peer.messages('input').map(packet => packet.frame), [0, 1]);
+    core._netplay_capture_local_input = () => 0x01020003;
+    animate();
+    assert.deepEqual(peer.messages('input').slice(2), [
+        { type: 'input', player: 2, frame: 2, buttons: 0x1234, stick_x: 127, stick_y: -128 }
+    ]);
+    assert.deepEqual(frames, []);
+    for (let frame = 0; frame <= 2; frame++) {
+        peer.receive('input', { ...input, player: 1, frame });
+        animate();
+        if (frame < 2) tick(17);
+    }
+    assert.deepEqual(ports.slice(-4), [
+        [0, 1, -3, 4], [1, 0x1234, 127, -128], [2, 0, 0, 0], [3, 0, 0, 0]
+    ]);
+    assert.deepEqual(peer.messages('input').map(packet => packet.frame), [0, 1, 2, 3, 4]);
 });
 
 test('frame pump counts one stall per frame, fills all ports and preserves the first sample', async t => {

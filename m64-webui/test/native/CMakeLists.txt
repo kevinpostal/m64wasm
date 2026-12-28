@@ -88,6 +88,18 @@ target_sources(cxd4_test PRIVATE cxd4_divide.c cxd4_module.c cxd4_multiply.c
                                  cxd4_scalar.c cxd4_select.c)
 set_tests_properties(cxd4 PROPERTIES TIMEOUT 15)
 native_unit(encoding_crc32 "${src}/libretro-common/encodings/encoding_crc32.c")
+foreach(unit compat_fnmatch compat_getopt)
+    native_unit(${unit} "${src}/libretro-common/compat/${unit}.c")
+endforeach()
+set(resamplers "${src}/libretro-common/audio/resampler")
+native_unit(audio_resampler "${resamplers}/audio_resampler.c")
+target_compile_options(audio_resampler PRIVATE -include "${CMAKE_CURRENT_SOURCE_DIR}/string_bindings.h")
+target_compile_definitions(audio_resampler_test PRIVATE DONT_WANT_ARM_OPTIMIZATIONS)
+target_sources(audio_resampler_test PRIVATE
+    "${resamplers}/drivers/nearest_resampler.c" "${resamplers}/drivers/null_resampler.c"
+    "${resamplers}/drivers/sinc_resampler.c" "${src}/libretro-common/memmap/memalign.c"
+    "${src}/libretro-common/compat/compat_strl.c")
+native_unit(null_resampler "${resamplers}/drivers/null_resampler.c")
 native_unit(nearest_resampler "${src}/libretro-common/audio/resampler/drivers/nearest_resampler.c")
 target_compile_definitions(nearest_resampler PRIVATE calloc=test_calloc)
 native_unit(af_rtc "${si}/af_rtc.c")

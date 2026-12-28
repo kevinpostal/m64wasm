@@ -151,8 +151,8 @@ int main(int argc, char **argv)
     VK(vkCreateDevice(gpu, &dinfo, NULL, &device));
     vkGetDeviceQueue(device, 0, 0, &queue);
 
-    VkDescriptorType first = draw ? (!strcmp(argv[1], "blend") ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE :
-                              VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) :
+    VkDescriptorType first = draw ? (!strcmp(argv[1], "deinterlace") ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER :
+                              VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) :
                              (vram ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
     VkDescriptorPoolSize sizes[] = {{first, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}};
     VkDescriptorPoolCreateInfo pool_info = {

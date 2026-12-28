@@ -17,7 +17,7 @@ ADAPTERS = {
     'php': ('xdebug',),
     'rust': ('llvm-branch',),
     'scripts': ('python2', 'shell'),
-    'shader': ('gles300', 'vulkan-clear', 'vulkan-vi'),
+    'shader': ('gles300', 'vulkan-clear', 'vulkan-vi', 'vulkan-vi-fetch-bug'),
 }
 
 

@@ -689,7 +689,7 @@ test('a dedicated invitation joins the matching room-list entry', () => {
     };
 
     netplay.acceptDedicatedInvitationRooms(
-        'wss://relay.example/netplay', [invitedRoom]);
+        'wss://relay.example/netplay', [null, { room: 41 }, invitedRoom]);
 
     assert.strictEqual(joined, invitedRoom);
     assert.equal(netplay.pendingDedicatedInvite, null);
@@ -819,27 +819,33 @@ test('a synchronous transport send failure is reported as unsent', () => {
     }
 });
 
-test('resuming replaces the stale input window with fresh input', () => {
+test('resetting an input window retains earlier inputs and retries only the new window', () => {
     const netplay = Object.create(N64Netplay.prototype);
     const sent = [];
     netplay.player = 2;
     netplay.inputDelay = 2;
     netplay.inputs = new Map();
-    netplay.localSentFrames = new Set([31, 32, 33]);
+    netplay.localSentFrames = new Set();
     netplay.captureLocalInput = () =>
         ({ buttons: 99, stick_x: 0, stick_y: 0 });
     netplay.sendJson = (message) => {
         sent.push(message);
         return true;
     };
-    netplay.storeInput(31, 2,
-        { buttons: 1, stick_x: 2, stick_y: 3 });
-    netplay.storeInput(32, 2,
-        { buttons: 4, stick_x: 5, stick_y: 6 });
-    netplay.storeInput(33, 2,
-        { buttons: 7, stick_x: 8, stick_y: 9 });
+    const remote = { buttons: 8, stick_x: -5, stick_y: 6 };
+    for (let frame = 30; frame <= 33; frame++) {
+        netplay.submitInput(frame, { buttons: frame, stick_x: 2, stick_y: 3 });
+        netplay.storeInput(frame, 1, remote);
+    }
+    assert.deepEqual(sent.map(message => message.frame), [30, 31, 32, 33]);
+    sent.length = 0;
 
     netplay.resetInputWindow(31);
+    assert.deepEqual([...netplay.inputs.keys()], [30]);
+    assert.deepEqual(netplay.inputs.get(30).slice(1, 3),
+        [remote, { buttons: 30, stick_x: 2, stick_y: 3 }]);
+    netplay.submitInput(30, { buttons: 0, stick_x: 0, stick_y: 0 });
+    assert.equal(netplay.inputs.get(30)[2].buttons, 30);
     netplay.fillLocalInputPipeline(31);
 
     assert.deepEqual(sent.map((message) => ({

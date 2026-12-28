@@ -107,6 +107,48 @@ void main()
                 with self.assertRaises(ValueError):
                     shader.normalize(root, out, files, variant)
 
+    def test_divot_call_counts_and_missing_edges(self):
+        for variant, name in [('vulkan-vi', 'divot'), ('vulkan-vi-fetch-bug', 'divot-fetch')]:
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                out = root / 'out'
+                out.mkdir()
+                tests = root / shader.TEST
+                tests.parent.mkdir(parents=True)
+                tests.symlink_to(ROOT / shader.TEST, target_is_directory=True)
+                expected, paths = CASES[variant][name]
+                vert, frag = paths
+                (root / frag).parent.mkdir(parents=True)
+                for path in (vert, str(Path(frag).with_name('vi_debug.h'))):
+                    (root / path).write_bytes((ROOT / path).read_bytes())
+                text = (ROOT / frag).read_text()
+                text = text.replace('void main()', '''void unused()
+{
+    uint untouched = 9u;
+}
+void main()''').replace('ivec2 pix =', '''if (gl_FragCoord.x < 0.0)
+        FragColor = uvec4(0);
+    ivec2 pix =''')
+                (root / frag).write_text(text)
+                files = [vert, frag, 'unused.frag']
+                (root / 'unused.frag').write_text('#version 450\nvoid main()\n{\n}\n')
+                shader.collect(root, out, files, variant)
+                result = shader.normalize(root, out, files, variant)
+                self.assertIn('unmeasured', result['unused.frag'])
+                hits = {p[4]: p[5] for p in result[frag]['functions']}
+                self.assertEqual(hits['unused'], 0)
+                self.assertEqual(hits['main'], 4)
+                self.assertEqual(hits['median3'], 15 if name == 'divot-fetch' else 9)
+                self.assertEqual(hits['swap'], 19 if name == 'divot-fetch' else 13)
+                self.assertEqual([p[5] for p in result[frag]['branches'][6:8]], [0, 4])
+                path = out / f'{name}.probed.bin'
+                raw = bytearray(path.read_bytes())
+                offset = 32 + len(expected) + 12  # digest, color attachments, vertex trace
+                raw[offset] ^= 1  # add or remove one swap invocation
+                path.write_bytes(raw)
+                with self.assertRaisesRegex(ValueError, 'Inconsistent divot call count'):
+                    shader.normalize(root, out, files, variant)
+
     def test_vram_include_mapping(self):
         _, (target,) = CASES['vulkan-vi']['extract-8888']
         src = (ROOT / target).read_bytes()

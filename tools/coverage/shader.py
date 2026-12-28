@@ -1,8 +1,7 @@
-"""One bit per source point per invocation, read back from the software GPU.
+"""Read back GPU probes for a restricted GLSL subset without loops or short circuits.
 
-The admitted GLSL subset has no loops, repeated calls, executable macros or
-short-circuit expressions. Thus each site executes at most once per invocation.
-Do not silently generalize these maps to shader variants that violate that rule.
+Single-visit programs use one bit per site. The divot filter calls helpers
+repeatedly and instead records validated per-site counts for each fragment.
 """
 
 from collections import defaultdict
@@ -23,13 +22,13 @@ STAGES = {'vert': (3, 'gl_VertexIndex'), 'frag': (4, 'uint(gl_FragCoord.y) * 2u 
 # Only interfaces and compile-time constants may precede the functions.
 DECLARATION = re.compile(r'''
     precision\ highp\ float;
-  | (?:layout\([^()]+\)\s*)?(?:uniform|out|in)\s+\w+\s+\w+;
+  | (?:layout\([^()]+\)\s*)?(?:uniform|out|in)\s+(?:mediump\s+)?\w+\s+\w+;
   | layout\(local_size_x_id\s*=\s*0\)\s+in;
   | layout\(constant_id\s*=\s*1\)\s+const\ int\ PAGE_STRIDE\s*=\s*\d+;
   | layout\([^()]+\)\s*(?:(?:readonly|writeonly)\s+)?(?:uniform|buffer)\s+\w+
 ''', re.X)
 BUILTINS = {'vec2', 'vec4', 'ivec2', 'uvec4', 'uint', 'int', 'float', 'texture', 'textureLod', 'texelFetch',
-            'any', 'greaterThanEqual', 'imageStore'}
+            'any', 'greaterThanEqual', 'imageStore', 'ivec3', 'texelFetchOffset'}
 
 # Only this reviewed pair of flat headers is admitted. Their contents are
 # compiled into both versions; neither header receives execution credit here.
@@ -51,6 +50,8 @@ def require(ok, message):
 
 
 class Shader:
+    counted = False
+
     def __init__(self, source, stage, es, vram_dir=None):
         self.source = self.original = source
         self.invocations, self.index = STAGES[stage]
@@ -110,6 +111,9 @@ class Shader:
             match = re.fullmatch(r'void\s+(\w+)\(\)', self.peek())
             if self.vram and not match:
                 match = re.fullmatch(r'uvec4 (fetch_color)\(ivec2 \w+\)', self.peek())
+            if self.counted and not match:
+                match = (re.fullmatch(r'void (swap)\(inout uint a, inout uint b\)', self.peek()) or
+                         re.fullmatch(r'uint (median3)\(uint left, uint center, uint right\)', self.peek()))
             require(match and match[1] not in self.functions and match[1] not in BUILTINS,
                     f'Unsupported shader function: {self.current()}')
             name = match[1]
@@ -141,7 +145,7 @@ class Shader:
     def site(self, metric, label):
         line, col, text = self.current()
         bit = 1 << len(self.points)
-        require(bit < 1 << (64 if self.vram else 32), 'Shader exceeds the trace word')
+        require(bit < 1 << (64 if self.vram or self.counted else 32), 'Shader exceeds the trace word')
         self.points.append((metric, [line, col, line, col + len(text), label], bit))
         return bit
 
@@ -184,11 +188,18 @@ class Shader:
         conditional = re.fullmatch(r'if\s*\(([^;{}]+)\)', text)
         expression = conditional[1] if conditional else text
         calls = re.findall(r'\b(\w+)\s*\(', expression)
-        call = self.vram and re.fullmatch(r'uvec4 \w+\s*=\s*fetch_color\(\w+\);', text)
-        if call:
+        callee = None
+        if self.vram and re.fullmatch(r'uvec4 \w+\s*=\s*fetch_color\(\w+\);', text):
             require(not self.called and 'fetch_color' in self.functions, 'Repeated or recursive shader call')
             self.called = True
-            calls.remove('fetch_color')
+            callee = 'fetch_color'
+        elif self.counted and re.fullmatch(r'swap\(\w+, \w+\);', text):
+            callee = 'swap'
+        elif self.counted and re.fullmatch(r'uint \w+ = median3\([\w., ]+\);', text):
+            callee = 'median3'
+        if callee:
+            require(callee in self.functions, 'Forward or recursive shader call')
+            calls.remove(callee)
         require(not re.search(r'\?|&&|\|\||\^\^|#|\b(?:for|while|do|switch|discard|break|continue)\b', text)
                 and set(calls) <= BUILTINS, f'Unmapped expression at {line}:{col}: {text}')
         bit = self.site('statements', 'if' if conditional else 'statement')
@@ -212,10 +223,10 @@ class Shader:
             otherwise = self.arm(no, other == 'else' or other.startswith('else if'))
             return bit, (then, otherwise)
         returning = re.fullmatch(r'return(?: \w+)?;', text)
-        require(returning or re.fullmatch(r'(?:\w+\s+)?\w+(?:\.\w+|\[[^;{}]+\])?\s*(?:[+*&]|>>)?=\s*[^;{}]+;', text)
+        require(returning or callee or re.fullmatch(r'(?:\w+\s+)?\w+(?:\.\w+|\[[^;{}]+\])?\s*(?:[+*&]|>>)?=\s*[^;{}]+;', text)
                 or re.fullmatch(r'imageStore\([^;{}]+\);', text), f'Unsupported shader statement at {line}:{col}: {text}')
         self.output.append(self.take())
-        return bit, 'return' if returning else 'fetch_color' if call else None
+        return bit, 'return' if returning else callee
 
     def validate_scanout(self, name, expected, words):
         # A trace may be structurally valid but belong to another specialization.
@@ -284,6 +295,83 @@ class Shader:
         return result
 
 
+class DivotFilter(Shader):
+    counted = True
+
+    def __init__(self, path, dual):
+        source = path.read_bytes()
+        header = path.with_name('vi_debug.h').read_bytes()
+        require(sha256(header).hexdigest() == '03e9acde344bb660230411f3024bc24894e4645f5902133884a6b43142b6c86b',
+                'Unreviewed VI debug header')
+        # DEBUG_ENABLE is off: this header defines only unused no-op macros.
+        include = b'#include "vi_debug.h"'
+        require(source.count(include) == 1 and b'GENERIC_MESSAGE' not in source, 'Unmapped VI debug code')
+        # Map both FETCH_BUG sections without changing source line numbers.
+        lines = source.replace(include, b'').splitlines(keepends=True)
+        guarded = False
+        guards = 0
+        for i, line in enumerate(lines):
+            if line.strip() == b'#if defined(FETCH_BUG) && FETCH_BUG':
+                require(not guarded, 'Nested divot guard')
+                guarded = True
+                guards += 1
+            elif guarded and line.strip() == b'#endif':
+                guarded = False
+            elif not guarded:
+                continue
+            else:
+                require(not line.lstrip().startswith(b'#'), 'Unknown divot directive')
+                if dual:
+                    continue
+            lines[i] = b'\n'
+        require(not guarded and guards == 2, 'Incomplete divot guard mapping')
+        super().__init__(b''.join(lines), 'frag', False)
+        self.source = source
+        self.original = source.replace(include, header)
+        if dual:
+            self.original = self.original.replace(b'#version 450', b'#version 450\n#define FETCH_BUG 1', 1)
+        self.trace = struct.Struct('<256I')  # four pixels, 64 counters each
+
+    def probe(self, bit):
+        self.output.append(f'atomicAdd(m64Probe[64u * ({self.index}) + {bit.bit_length() - 1}u], 1u);')
+
+    def metrics(self, words):
+        require(len(words) == 256, 'Missing divot fragments')
+        totals = defaultdict(int)
+        for start in range(0, len(words), 64):
+            counts = {1 << i: n for i, n in enumerate(words[start:start + 64])}
+            calls = defaultdict(int, main=1)
+
+            def walk(body, count):
+                for index, (bit, action) in enumerate(body):
+                    require(counts[bit] == count, 'Inconsistent divot statement count')
+                    if action == 'return':
+                        require(index == len(body) - 1, 'Unsupported nonterminal divot return')
+                    elif isinstance(action, str):
+                        calls[action] += count
+                    elif action:
+                        require(sum(counts[b] for b, _ in action) == count, 'Missing divot branch outcome')
+                        for edge, child in action:
+                            walk(child, counts[edge])
+
+            # Calls only reach earlier declarations; validate repeated helper
+            # entries against actual call-site counts, not a set of hit bits.
+            for name, (entry, body) in reversed(self.functions.items()):
+                require(counts[entry] == calls[name], 'Inconsistent divot call count')
+                walk(body, calls[name])
+            require(not any(words[start + len(self.points):start + 64]), 'Unknown divot counters')
+            for bit, value in counts.items():
+                totals[bit] += value
+        result = {'lines': [], 'statements': [], 'branches': [], 'functions': [], 'na': {}}
+        lines = defaultdict(int)
+        for metric, span, bit in self.points:
+            result[metric].append(span + [totals[bit]])
+            if metric != 'branches':
+                lines[span[0]] = totals[bit]
+        result['lines'] = [[line, 0, line, 0, 'glsl', hits] for line, hits in lines.items()]
+        return result
+
+
 def cases(root, paths, variant):
     suites = runpy.run_path(str(root / TEST / 'cases.py'))['CASES']
     require(variant in suites and len(paths) == len(set(paths)), 'Unknown shader variant or duplicate source')
@@ -297,14 +385,17 @@ def cases(root, paths, variant):
         for path, stage in zip(names, stages, strict=True):
             if path not in mapped:
                 src = root / path
-                mapped[path] = Shader(src.read_bytes(), stage, variant == 'gles300',
-                                      src.parent if src.name == 'extract_vram.comp' else None)
+                if src.name == 'vi_divot.frag':
+                    mapped[path] = DivotFilter(src, variant == 'vulkan-vi-fetch-bug')
+                else:
+                    mapped[path] = Shader(src.read_bytes(), stage, variant == 'gles300',
+                                          src.parent if src.name == 'extract_vram.comp' else None)
             shaders[path] = mapped[path]
         digest = sha256(f'{variant}/{name}'.encode())
         for path, shader in shaders.items():
             digest.update(path.encode())
             digest.update(sha256(shader.source).digest())
-            if shader.vram:
+            if shader.vram or shader.counted:
                 digest.update(sha256(shader.original).digest())
             digest.update(sha256(shader.probed).digest())
         yield name, stages, expected, shaders, digest.digest()

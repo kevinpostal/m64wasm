@@ -37,6 +37,12 @@ EXTRACT = {
 }
 
 RDP = 'm64-webui/code/src/mupen64plus-video-paraLLEl/parallel-rdp/parallel-rdp/shaders/'
+# Full-coverage triples keep the center, even if it is an outlier. Otherwise
+# the RGB channels use the median independently, retaining the center coverage.
+DIVOT = bytes.fromhex('1e0a3207 1e144607 023c0802 03320707')
+FETCH_BUG = bytes.fromhex('0c501204 0d461107 0a141e07 28323c07')
+DIVOT_STAGES = (RDP + 'fullscreen.vert', RDP + 'vi_divot.frag')
+
 CASES = {
     'gles300': {
         'texture': (GLES, ('m64-webui/code/shader_vert.hlsl', 'm64-webui/code/shader_frag.hlsl')),
@@ -46,7 +52,11 @@ CASES = {
         'mask': (MASK, (RDP + 'clear_write_mask.comp',)),
         'resolve': (RESOLVE, (RDP + 'masked_rdram_resolve.comp',)),
     },
+    'vulkan-vi-fetch-bug': {
+        'divot-fetch': (DIVOT + FETCH_BUG, DIVOT_STAGES),
+    },
     'vulkan-vi': {
+        'divot': (DIVOT, DIVOT_STAGES),
         **{f'extract-{mode}': (pixels, (RDP + 'extract_vram.comp',)) for mode, pixels in EXTRACT.items()},
         # Premultiply the RGB primaries by 1, 128/255 and 64/255; no residual alpha.
         'blend': (bytes.fromhex('ff000000 00800000 00004000 00000000'),

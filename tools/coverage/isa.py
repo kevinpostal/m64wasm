@@ -18,7 +18,7 @@ ARM = {'armv7-neon-elf': ('armv7-linux-gnueabihf', 'elf32-littlearm'),
        'armv7-neon-macho': ('armv7-apple-ios9', 'mach-o arm'),
        THUMB_MACHO: ('armv7-apple-ios9', 'mach-o arm'),
        THUMB: ('armv7-linux-gnueabihf', 'elf32-littlearm')}
-WINDOWS = {'win64-nasm': 'dyna_start_nasm_x64.S', 'win64-masm': 'dyna_start.S'}
+WINDOWS = {'win64-nasm': ('dyna_start_nasm_x64.S', 'dyna_start_nasm_x86.S'), 'win64-masm': ('dyna_start.S',)}
 
 
 def _llvm(name):
@@ -177,7 +177,7 @@ def _decode(report):
     arm = variant in ARM
     name = Path(report['path']).name
     fmt = ARM[variant][1] if arm else 'coff-x86-64'
-    if not arm and WINDOWS[variant] != name:
+    if not arm and name not in WINDOWS[variant]:
         raise ValueError(f'Wrong Windows assembler for {name}')
     if f'file format {fmt}\n' not in dump or dump.count('Disassembly of section ') != 1:
         raise ValueError(f'Unexpected object format or sections for {variant}')

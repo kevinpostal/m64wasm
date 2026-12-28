@@ -25,7 +25,8 @@ int read_reg(unsigned address, int enabled) {
     return -1;
 }
 int write_reg(unsigned address) { return OFFSET(address); }
-int main(void) { return read_reg(0x10c, 1) != 3; }
+int permitted(int active, int writable) { return active && writable; }
+int main(void) { return read_reg(0x10c, 1) != 3 || permitted(1, 0); }
 ''')
             untouched = root / 'unused.c'
             untouched.write_text('int other(void) { return 42; }\n')
@@ -46,7 +47,11 @@ int main(void) { return read_reg(0x10c, 1) != 3; }
                 bodies = native._ast_sites(ast, code.read_bytes(), code.name)
                 return native._normalize_file(files[code.name], bodies, report, code.read_bytes())['branches']
 
-            self.assertEqual([(p[0], p[-1]) for p in decisions()], [(4, 1), (4, 0)])
+            self.assertEqual(sorted((p[0], p[4].split(':')[-1], p[-1]) for p in decisions() if p[0] == 4),
+                             [(4, 'false', 0), (4, 'true', 1)])
+            self.assertEqual([(p[4], p[-1]) for p in decisions() if p[0] == 8],
+                             [('permitted:true', 1), ('permitted:false', 0),
+                              ('permitted:true', 0), ('permitted:false', 1)])
             expansion, = [e for e in files[code.name]['expansions'] if e['branches']]
             expansion['branches'].clear()
             with self.assertRaisesRegex(ValueError, 'Incomplete'):

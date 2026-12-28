@@ -136,11 +136,20 @@ def _ast_sites(ast, source, path):
             raise ValueError(f"Unsupported native decision: {kind}")
         if kind in ("IfStmt", "WhileStmt", "ForStmt", "DoStmt", "ConditionalOperator"):
             index = {"DoStmt": -1, "ForStmt": 2}.get(kind, 0)
-            # Apple libc inserts fortify checks inside its own macros. LLVM
-            # excludes system headers. Still visit all arguments below.
+            # LLVM excludes checks spelled inside libc's fortify and assert
+            # macros. Project-defined assertions are separate obligations.
             spelling = node["range"]["begin"].get("spellingLoc", {}).get("file", "")
-            if children[index] and ".sdk/usr/include/secure/" not in spelling:
+            libc = ".sdk/usr/include/secure/" in spelling or spelling.endswith("/usr/include/assert.h")
+            if children[index] and not libc:
                 yield from conditions(children[index])
+        elif children and (kind in ("ReturnStmt", "VarDecl") or node.get("opcode") == "="):
+            # A short circuit is also a decision when its value is returned
+            # or stored, even with the implicit conversion from int to bool.
+            value = children[-1]
+            while value["kind"] in ("ImplicitCastExpr", "ParenExpr"):
+                value = value["inner"][0]
+            if value.get("opcode") in ("&&", "||"):
+                yield from conditions(value)
         for child in children:
             yield from decisions(child)
 
@@ -183,6 +192,7 @@ def _span(region):
 # branch records. Use the TU that explicitly takes their addresses. Other
 # builds and executable macros have independent inventory obligations.
 HEADER_TARGETS = {
+    "m64-webui/code/src/libretro-common/include/string/stdstring.h": "audio_resampler",
     "m64-webui/code/src/Graphics/3dmath.h": "3dmaths",
     "m64-webui/code/src/libretro-common/include/retro_miscellaneous.h": "3dmaths",
     "m64-webui/code/src/mupen64plus-core/src/main/util.h": "config",
