@@ -62,7 +62,10 @@ function exposeDecisions(program) {
             }
         },
         'ForStatement|WhileStatement|DoWhileStatement'({ node }) {
-            if (!node.test) return;
+            // `while (true)` has the same unconditional back edge as
+            // `for (;;)`. Its exits are the decisions inside the body.
+            // Do not synthesize a `true ? true : false` decision.
+            if (!node.test || t.isBooleanLiteral(node.test)) return;
             const { test } = node;
             node.test = t.conditionalExpression(test, t.booleanLiteral(true), t.booleanLiteral(false));
             node.test.loc = node.test.consequent.loc = node.test.alternate.loc = test.loc;

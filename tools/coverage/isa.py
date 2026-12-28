@@ -11,8 +11,10 @@ import subprocess
 import tempfile
 
 
+THUMB = 'armv7-thumb-neon-elf'
 ARM = {'armv7-neon-elf': ('armv7-linux-gnueabihf', 'elf32-littlearm'),
-       'armv7-neon-macho': ('armv7-apple-ios9', 'mach-o arm')}
+       'armv7-neon-macho': ('armv7-apple-ios9', 'mach-o arm'),
+       THUMB: ('armv7-linux-gnueabihf', 'elf32-littlearm')}
 WINDOWS = {'win64-nasm': 'dyna_start_nasm_x64.S', 'win64-masm': 'dyna_start.S'}
 
 
@@ -45,8 +47,37 @@ def _inline_listing(source, flags, directory):
     return obj
 
 
-def _arm_words(dump):
-    return re.findall(r'^\s*([0-9a-f]+):\s+([0-9a-f]{8})\s', dump, re.M)
+def _arm_rows(dump):
+    # Compare every disassembly row, including both halfwords of wide T32.
+    return re.findall(r'^[ \t]*([0-9a-f]+):[ \t]+(.+)$', dump, re.M)
+
+
+def _symbol_rows(symbols, thumb):
+    if not thumb:
+        return [row.split() for row in symbols.splitlines()]
+    # llvm-nm strips the Thumb bit from STT_FUNC values. Require a single
+    # Thumb code region, and validate the actual ELF interworking addresses
+    # before turning them into even offsets for the disassembler and trace.
+    rows = []
+    mapping = []
+    sections = set()
+    for row in symbols.splitlines():
+        if not re.match(r'^\s*[1-9]\d*:', row):
+            continue
+        _, value, size, kind, binding, _, section, name = row.split()
+        if kind in ('FILE', 'SECTION'):
+            continue
+        addr = int(value, 16)
+        sections.add(section)
+        if name.startswith('$'):
+            mapping.append((name.split('.')[0], addr))
+        elif kind == 'FUNC' and binding == 'GLOBAL' and addr & 1:
+            rows.append((name, 'T', f'{addr - 1:x}', size))
+        else:
+            raise ValueError(f'Invalid Thumb symbol: {row}')
+    if mapping != [('$t', 0)] or len(sections) != 1:
+        raise ValueError('Missing or mixed Thumb mapping symbols')
+    return rows
 
 
 def _assemble(root, path, variant, directory):
@@ -54,22 +85,23 @@ def _assemble(root, path, variant, directory):
     obj = directory / 'unit.o'
     listing = ''
     flags = []
+    original = None
+    thumb = variant == THUMB
+    symbol_tool = ([_llvm('llvm-readelf'), '--symbols', '--wide'] if thumb
+                   else [_llvm('llvm-nm'), '-P', '--defined-only'])
     if variant in ARM:
-        compiler = [_llvm('clang'), '--target=' + ARM[variant][0], '-marm', '-mfpu=neon']
+        target = ARM[variant][0]
+        compiler = [_llvm('clang'), '--target=' + target, '-mthumb' if thumb else '-marm', '-mfpu=neon']
         subprocess.run([*compiler, '-g', '-c', path, '-o', obj], cwd=root, check=True)
-        flags = ['--triple=' + ARM[variant][0], '--mattr=+neon']
+        triple = target.replace('armv7', 'thumbv7') if thumb else target
+        flags = ['--triple=' + triple, '--mattr=+neon']
         if source.suffix == '.c':
             annotated = _inline_listing(source, compiler, directory)
             listing = subprocess.check_output([_llvm('llvm-objdump'), '-drz', *flags, obj], text=True)
             # File-scope asm has a standalone line table, no DWARF compilation
             # unit for llvm-objdump -l to resolve.
             listing += subprocess.check_output([_llvm('llvm-dwarfdump'), '--debug-line', annotated], text=True)
-            for image in (obj, annotated):
-                names = subprocess.check_output([_llvm('llvm-nm'), '-P', '--defined-only', image], text=True)
-                if image == obj:
-                    original = names
-                elif names != original:
-                    raise ValueError(f'Changed inline assembly symbols in {path}')
+            original = subprocess.check_output([*symbol_tool, obj], text=True)
             obj = annotated
     elif variant == 'win64-nasm':
         log = directory / 'unit.lst'
@@ -88,9 +120,39 @@ def _assemble(root, path, variant, directory):
     else:
         raise ValueError(f'Unsupported ISA variant {variant}')
     dump = subprocess.check_output([_llvm('llvm-objdump'), '-hlrdz', *flags, obj], text=True)
-    symbols = subprocess.check_output([_llvm('llvm-nm'), '-P', '--defined-only', obj], text=True)
+    symbols = subprocess.check_output([*symbol_tool, obj], text=True)
+    if original is not None and _symbol_rows(original, thumb) != _symbol_rows(symbols, thumb):
+        raise ValueError(f'Changed inline assembly symbols in {path}')
     return {'path': path, 'variant': variant, 'sha256': sha256(source.read_bytes()).hexdigest(),
             'listing': listing, 'dump': dump, 'symbols': symbols}
+
+
+def _arm_instruction(fields, thumb, row):
+    # llvm-objdump prints a little-endian A32 word, but T32 is printed in
+    # execution order as one or two individually little-endian halfwords.
+    width = 2 if thumb else 4
+    if not re.fullmatch('[0-9a-f]{%d}' % (2 * width), fields[0]):
+        raise ValueError(f'Wrong ARM instruction encoding: {row}')
+    word = int(fields.pop(0), 16)
+    raw = word.to_bytes(width, 'little')
+    if thumb and word >= 0xe800:  # prefixes 11101, 11110 and 11111
+        if not fields or not re.fullmatch('[0-9a-f]{4}', fields[0]):
+            raise ValueError(f'Missing Thumb halfword: {row}')
+        raw += int(fields.pop(0), 16).to_bytes(2, 'little')
+    if not fields:
+        raise ValueError(f'Missing ARM opcode: {row}')
+    # Only direct conditional branches have distinct observable successors
+    # here. Reject IT blocks and unsupported conditional transfers.
+    branch = re.fullmatch(r'b(eq|ne|hs|cs|lo|cc|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)(?:\.w)?', fields[0])
+    if thumb:
+        conditional = 0xd000 <= word < 0xde00
+        if fields[0].startswith(('it', 'cbz', 'cbnz')) or conditional != bool(branch):
+            raise ValueError(f'Unsupported Thumb condition: {row}')
+    else:
+        conditional = word >> 28 < 14
+        if conditional and not branch:
+            raise ValueError(f'Unsupported predicated instruction: {row}')
+    return raw, conditional
 
 
 def _decode(report):
@@ -112,12 +174,16 @@ def _decode(report):
     # location per parsed instruction; require one-to-one with disassembly.
     if arm:
         if name.endswith('.c'):
-            if not listing or _arm_words(listing) != _arm_words(dump):
+            if not listing or _arm_rows(listing) != _arm_rows(dump):
                 raise ValueError(f'Inline debug mapping changed the instruction stream in {name}')
             if re.findall(r'^ +name: "([^"]+)"$', listing, re.M) != [name]:
                 raise ValueError(f'Unexpected inline source table in {name}')
             locations = [(line, address) for address, line in re.findall(
                 r'^0x([0-9a-f]+) +(\d+) +0 +1 +0 +0 +0 +is_stmt *$', listing, re.M)]
+            ends = re.findall(r'^0x([0-9a-f]+) +\d+ +0 +1 +0 +0 +0 +is_stmt end_sequence *$', listing, re.M)
+            row_count = len(re.findall(r'^0x', listing, re.M))
+            if [int(address, 16) for address in ends] != sizes or row_count != len(locations) + 1:
+                raise ValueError(f'Incomplete inline line table in {name}')
         else:
             locations = re.findall(r'^; (?:.*/)?' + re.escape(name) + r':(\d+)\n +([\da-f]+):', dump, re.M)
     elif variant == 'win64-nasm':
@@ -145,13 +211,8 @@ def _decode(report):
             raise ValueError(f'Mismatched source address: {row}')
         lines[addr] = int(line)
         if arm:
-            word = int(fields.pop(0), 16)
-            code.extend(word.to_bytes(4, 'little'))
-            # A32 condition field: 0..13 are predicated; only direct branches
-            # have a distinct observable successor in this instrumentation.
-            conditional = word >> 28 < 14
-            if conditional and not re.fullmatch(r'b(eq|ne|hs|cs|lo|cc|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)', fields[0]):
-                raise ValueError(f'Unsupported predicated instruction: {row}')
+            raw, conditional = _arm_instruction(fields, variant == THUMB, row)
+            code.extend(raw)
         else:
             while fields and re.fullmatch('[0-9a-f]{2}', fields[0]):
                 code.append(int(fields.pop(0), 16))
@@ -170,8 +231,9 @@ def _decode(report):
             raise ValueError(f'Unobservable branch in {name}')
 
     entries = {}
-    for row in report['symbols'].splitlines():
-        symbol, kind, offset, _ = row.split()
+    symbols = _symbol_rows(report['symbols'], variant == THUMB)
+    for row in symbols:
+        symbol, kind, offset, _ = row
         if not arm and kind == 't' and symbol in ('_A1', '_A2'):
             continue  # intra-procedure call/pop and return labels
         if kind in ('T', 't'):
@@ -182,6 +244,10 @@ def _decode(report):
                 raise ValueError(f'Ambiguous function address: {row}')
     if 0 not in entries:
         raise ValueError(f'No function at start of {name}')
+    if arm:
+        exports = [symbol for symbol, kind, offset, _ in symbols if kind == 'T' and int(offset, 16) == 0]
+        if sorted(exports) != ['_' + entries[0], entries[0]]:
+            raise ValueError(f'Missing ARM entry alias in {name}')
     return bytes(code), relocations, lines, branches, entries
 
 

@@ -3,7 +3,7 @@ name: Unit coverage
 on:
   pull_request:
   push:
-    branches: [main, test/full-unit-coverage]
+    branches: [main, test/full-unit-coverage, test/coverage-followup]
 
 permissions:
   contents: read

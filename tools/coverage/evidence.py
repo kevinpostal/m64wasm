@@ -12,7 +12,7 @@ ADAPTERS = {
     'web': ('istanbul',),
     'native': ('clang18', 'clang18-gles', 'clang18-thr', 'clang18-gles-thr',
                'pure-interpreter', 'cached-interpreter'),
-    'isa': ('armv7-neon-elf', 'armv7-neon-macho', 'win64-nasm', 'win64-masm'),
+    'isa': ('armv7-neon-elf', 'armv7-neon-macho', 'armv7-thumb-neon-elf', 'win64-nasm', 'win64-masm'),
     'php': ('xdebug',),
     'rust': ('llvm-branch',),
     'scripts': ('python2', 'shell'),

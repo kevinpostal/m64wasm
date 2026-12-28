@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { gzipSync } = require('node:zlib');
 const SaveStateFile = require('../dist/save-state-file');
+const { createDOM, loadScript } = require('../../tools/coverage/web-loader.cjs');
 
 const size = 16788288 + 1024 + 0x48800;
 const id = 'ABCDEF0123456789'.repeat(2);
@@ -14,6 +15,32 @@ function snapshot() {
     data.writeUInt32LE(0xffffffff, 16788300);
     return data;
 }
+
+test('the browser suggests a usable filename and refuses unverified imports without gzip support', async t => {
+    const dom = createDOM();
+    t.after(() => dom.window.close());
+    delete dom.window.DecompressionStream;
+    loadScript(dom, 'm64-webui/dist/save-state-file.js');
+    const files = dom.window.eval('SaveStateFile');
+    assert.equal(files.filename('', ''), 'Game - Save state.n64wasm');
+    assert.equal(files.filename('a'.repeat(61), 'b'.repeat(41)),
+        'a'.repeat(60) + ' - ' + 'b'.repeat(40) + '.n64wasm');
+    await assert.rejects(files.read(new Blob([gzipSync(snapshot())]), size), /cannot verify gzip/);
+});
+
+test('the event queue allows sixteen entries, not an empty or unterminated list', async () => {
+    const data = snapshot();
+    const read = () => SaveStateFile.read(new Blob([gzipSync(data)]), size);
+    data.writeUInt32LE(0xffffffff, 16788292);
+    await assert.rejects(read(), /event queue/);
+    for (let i = 0; i <= 16; ++i)
+        data.writeUInt32LE(0x800, 16788292 + i * 8);
+    await assert.rejects(read(), /event queue/);
+    data.writeUInt32LE(0xffffffff, 16788292 + 16 * 8);
+    assert.equal((await read()).romId, id);
+    data.writeUInt32LE(3, 16788292);
+    await assert.rejects(read(), /event queue/);
+});
 
 test('an exported state retains its gzip payload and ROM identifier', async () => {
     const gzip = gzipSync(snapshot());

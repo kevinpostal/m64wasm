@@ -3,7 +3,7 @@
 from struct import pack, pack_into, unpack
 from unittest import TestCase
 
-from unicorn import Uc, UC_ARCH_ARM, UC_ARCH_X86, UC_HOOK_CODE, UC_MODE_ARM, UC_MODE_64
+from unicorn import Uc, UC_ARCH_ARM, UC_ARCH_X86, UC_HOOK_CODE, UC_MODE_ARM, UC_MODE_THUMB, UC_MODE_64
 from unicorn import UC_PROT_EXEC, UC_PROT_READ, UC_PROT_WRITE
 from unicorn import arm_const as arm, x86_const as x86
 
@@ -17,7 +17,7 @@ PAGE = 4096
 check = TestCase()
 
 
-def _execute(cpu, code, pc, preserved):
+def _execute(cpu, code, pc, preserved, *, thumb=False):
     check.assertLessEqual(len(code), PAGE)
     cpu.mem_map(CODE, PAGE, UC_PROT_READ | UC_PROT_EXEC)
     cpu.mem_write(CODE, code)
@@ -27,14 +27,14 @@ def _execute(cpu, code, pc, preserved):
     trace = []
     cpu.hook_add(UC_HOOK_CODE, lambda uc, addr, size, data: trace.append(addr - CODE),
                  begin=CODE, end=CODE + len(code) - 1)
-    cpu.emu_start(CODE, RETURN, count=256)
+    cpu.emu_start(CODE | int(thumb), RETURN, count=256)
     check.assertEqual(cpu.reg_read(pc), RETURN, 'unit did not return within instruction bound')
     for reg, value in values.items():
         check.assertEqual(cpu.reg_read(reg), value, f'callee-saved register {reg}')
     return trace
 
 
-def _audio(entry, code, n):
+def _audio(entry, code, n, *, thumb=False):
     if entry == 'convert_float_s16_asm':
         samples = (-2, -1, -0.75, -1.75 / 32768, 0, 0.5, 1, 2,
                    1.75 / 32768, -0.5, 0.25, 0.75, -0.125, 0.125, 32767 / 32768, -1 / 32768)
@@ -58,15 +58,17 @@ def _audio(entry, code, n):
     else:
         raise ValueError(f'No audio fixture for {entry}')
 
-    cpu = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+    cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB if thumb else UC_MODE_ARM)
     cpu.reg_write(arm.UC_ARM_REG_C1_C0_2, 0xf << 20)  # CP10/CP11 access
     cpu.reg_write(arm.UC_ARM_REG_FPEXC, 1 << 30)
     cpu.mem_map(STACK, PAGE, UC_PROT_READ | UC_PROT_WRITE)
     sp = STACK + PAGE - 16
     cpu.reg_write(arm.UC_ARM_REG_SP, sp)
-    cpu.reg_write(arm.UC_ARM_REG_LR, RETURN)
+    cpu.reg_write(arm.UC_ARM_REG_LR, RETURN | int(thumb))
+    caller = b'\x5a' * 16
     if entry == 'process_sinc_neon_asm':
-        cpu.mem_write(sp, pack('<I', n))  # AAPCS fifth argument
+        caller = pack('<I', n) + caller[4:]  # AAPCS fifth argument
+    cpu.mem_write(sp, caller)
     cpu.mem_map(DATA, PAGE, UC_PROT_READ | UC_PROT_WRITE)
     dest = DATA + 32
     cpu.reg_write(arm.UC_ARM_REG_R0, dest)
@@ -83,8 +85,10 @@ def _audio(entry, code, n):
         cpu.reg_write(arm.UC_ARM_REG_R0 + index, arg)
     preserved = [*range(arm.UC_ARM_REG_R4, arm.UC_ARM_REG_R11 + 1),
                  *range(arm.UC_ARM_REG_D8, arm.UC_ARM_REG_D15 + 1)]
-    trace = _execute(cpu, code, arm.UC_ARM_REG_PC, preserved)
+    trace = _execute(cpu, code, arm.UC_ARM_REG_PC, preserved, thumb=thumb)
+    check.assertEqual(bool(cpu.reg_read(arm.UC_ARM_REG_CPSR) & (1 << 5)), thumb, 'return instruction set')
     check.assertEqual(cpu.reg_read(arm.UC_ARM_REG_SP), sp)
+    check.assertEqual(cpu.mem_read(sp, len(caller)), caller)
     check.assertEqual(cpu.mem_read(dest - 16, len(output) + 32), guard + output + guard)
     return trace
 
@@ -144,4 +148,4 @@ def exercise(entry, code, relocations, variant):
     if entry == 'dyna_start':
         return [_dynarec(code, relocations, variant, stop) for stop in (False, True)]
     check.assertFalse(relocations)
-    return [_audio(entry, code, n) for n in (8, 16)]
+    return [_audio(entry, code, n, thumb=variant.startswith('armv7-thumb-')) for n in (8, 16)]

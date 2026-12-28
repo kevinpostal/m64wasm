@@ -63,11 +63,18 @@ test('unsupported compression sends original bytes but cannot receive gzip', asy
 
 // Only the signaling provider is simulated. Messages cross the registered
 // action callbacks; no second transport, peer connection or socket is created.
-function open(t, role, { selfId = 'self', ...options } = {}) {
+function open(t, role, { selfId = 'self', onSubscribe, ...options } = {}) {
     const sent = [], messages = [], errors = [], closes = [], opens = [];
     const statuses = [], reports = [], progress = [], offers = [], roms = [];
     const actions = {};
+    let leaveListener;
     const room = {
+        get onPeerLeave() { return leaveListener; },
+        set onPeerLeave(listener) {
+            leaveListener = listener;
+            // A provider can flush buffered peer events once both listeners exist.
+            onSubscribe?.(this, actions.n64ctl);
+        },
         makeAction(channel) {
             actions[channel] = {
                 send(data, options) { sent.push({ channel, data, ...options }); }
@@ -546,6 +553,25 @@ for (const mode of ['host', 'pinned', 'discovery']) {
     });
 }
 
+test('a guest that joins and leaves during subscription does not consume the only slot', t => {
+    const { room, ctl, send, sent, messages, errors } = open(t, 'host', {
+        onSubscribe(room, control) {
+            room.onPeerJoin('early');
+            control.onMessage(join, { peerId: 'early' });
+            room.onPeerLeave('early');
+        }
+    });
+    assert.deepEqual(sent, [{ channel: 'n64boot', target: 'early', data: { type: 'host_hello' } }]);
+    assert.deepEqual(messages, []);
+    send({ ...create, max_players: 2 });
+    room.onPeerJoin(guest.peerId);
+    ctl.onMessage(join, guest);
+    assert.equal(sent.at(-1).target, guest.peerId);
+    assert.equal(sent.at(-1).data.type, 'room_started');
+    assert.deepEqual(messages.at(-1).player_slots, [1, 2]);
+    assert.deepEqual(errors, []);
+});
+
 test('host discovery limits capacity, ignores duplicate or foreign requests and releases slots', async t => {
     const { socket, room, sent, boot, statuses } = open(t, 'host');
     assert.equal(socket.requestRom(), false);
@@ -646,6 +672,38 @@ test('migration restarts its deadline on another loss and closes only if the rep
     assert.deepEqual(closes, []);
     t.mock.timers.tick(1);
     assert.deepEqual(closes, [{ type: 'close', reason: 'host_disconnected' }]);
+});
+
+test('election ignores a malformed signaling identity instead of waiting for a non-peer', t => {
+    const { room, send, ctl, boot, sent, closes } = client(t, { selfId: 7 });
+    send(join);
+    ctl.onMessage({ type: 'room_join', ...settings }, host);
+    room.onPeerJoin(guest.peerId);
+    room.onPeerLeave(host.peerId);
+    t.mock.timers.tick(100);
+    boot.onMessage({ type: 'host_hello', migrated: true }, guest);
+    assert.deepEqual(sent.at(-1), { channel: 'n64ctl', target: guest.peerId, data: join });
+    t.mock.timers.tick(10000);
+    assert.deepEqual(closes, []);
+});
+
+test('a delayed handoff commit supersedes the pending election timeout', t => {
+    const { socket, room, send, ctl, boot, messages, closes } = client(t);
+    send(join);
+    socket.updateRom(game, Uint8Array.of(1));
+    ctl.onMessage({ type: 'room_started', ...settings }, host);
+    room.onPeerJoin(guest.peerId);
+    const assignments = [previous, me, { peer_id: guest.peerId, player: 3, name: 'Guest' }];
+    boot.onMessage({ type: 'host_handoff_notice', new_host: 'self', payload: { ...handoff, assignments } }, host);
+    room.onPeerLeave(host.peerId);
+    t.mock.timers.tick(100);
+    assert.equal(socket.hostId, guest.peerId);
+    boot.onMessage({ type: 'host_handoff_commit', new_host: 'self' }, host);
+    t.mock.timers.tick(10000);
+    assert.deepEqual(closes, []);
+    assert.equal(socket.role, 'host');
+    send({ type: 'latency_ping', id: 23, sent_at: 120 });
+    assert.deepEqual(messages.at(-1), { type: 'latency_pong', id: 23, sent_at: 120 });
 });
 
 test('the elected host gets capabilities and a rejoin with the latest ROM key, not stale controls', async t => {
