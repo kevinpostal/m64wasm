@@ -4407,11 +4407,9 @@ class N64Netplay {
             this.setJoinCancelable(false);
         if (packet.kind === this.binaryInitialState) {
             this.loadInitialState(packet);
-        } else if (packet.kind === this.binaryStateSync ||
-                   packet.kind === this.binaryStateDelta) {
-            this.loadAuthoritativeState(packet);
         } else {
-            this.setError('Unknown binary state packet type.');
+            // parseStatePacket accepts only initial, full sync and delta.
+            this.loadAuthoritativeState(packet);
         }
     }
 

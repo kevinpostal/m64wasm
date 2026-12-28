@@ -858,6 +858,7 @@ test('catalog prefers the newest matching URL, persists just the requested slice
     const loaded = nextCall(app, 'LoadEmulator');
     app.loadRomAndSavestate();
     assert.equal(app.loadRomFromUrl('other.v64'), false);
+    assert.equal(app.rom_name, 'game.z64');
     await loaded;
     assert.equal(selector.selectedIndex, 1);
     assert.equal(app.loadSavestateAfterBoot, true);
@@ -868,6 +869,7 @@ test('catalog prefers the newest matching URL, persists just the requested slice
     app.endRomLoad();
     const sent = nextCall(w.XMLHttpRequest.prototype, 'send');
     assert.equal(app.loadRomFromUrl('other.v64', '', '', true), true);
+    assert.equal(app.romLoadInProgress, true);
     await sent;
     const req = requests.pop();
     assert.deepEqual([req.method, req.url, req.responseType], ['GET', 'other.v64', 'arraybuffer']);

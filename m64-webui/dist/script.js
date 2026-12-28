@@ -1220,12 +1220,12 @@ class MyClass {
 
     loadRomFromUrl(path, displayName, source, loadingAlreadyStarted) {
         const title = displayName || this.extractRomName(path);
-        if (!loadingAlreadyStarted && !this.beginRomLoad(
-            'Loading ' + title + '…'))
-            return false;
-        if (loadingAlreadyStarted && !this.romLoadInProgress &&
-            !this.beginRomLoad('Loading ' + title + '…'))
-            return false;
+        if (this.romLoadInProgress) {
+            if (!loadingAlreadyStarted)
+                return false;
+        } else {
+            this.beginRomLoad('Loading ' + title + '…');
+        }
         this.rom_name = this.extractRomName(path);
         this.rom_display_name = title;
         this.romSource = source || 'catalog';
@@ -1250,9 +1250,8 @@ class MyClass {
 
     load_url(path) {
         console.log('loading ' + path);
-        if (!this.romLoadInProgress &&
-            !this.beginRomLoad('Downloading game…'))
-            return;
+        if (!this.romLoadInProgress)
+            this.beginRomLoad('Downloading game…');
 
         var req = new XMLHttpRequest();
         req.open("GET", path);

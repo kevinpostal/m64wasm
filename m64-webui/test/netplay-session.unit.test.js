@@ -2792,7 +2792,8 @@ test('bad full packets fail before native deserialization regardless of input vi
     for (const [buffer, reason] of [
         [packet.buffer.slice(0, 11), /too short/], [changed(packet, 3, 0), /magic/],
         [changed(packet, 4, 6), /protocol version/], [changed(packet, 12, 0), /size is incompatible/],
-        [changed(packet, 5, 255), /length\/type/], [packet.buffer.slice(0, -1), /length\/type/],
+        [changed(packet, 5, 0), /length\/type/], [changed(packet, 5, 255), /length\/type/],
+        [packet.buffer.slice(0, -1), /length\/type/],
         [changed(packet, 8, 1), /Unexpected initial/]
     ]) {
         await n.onBinaryMessage(buffer);
