@@ -448,6 +448,38 @@ mod unit {
     }
 
     #[test]
+    fn host_departure_restarts_only_when_the_remaining_players_meet_policy() {
+        for wait in [false, true] {
+            let app = AppState::new(test_config(false));
+            let (host, _h) = connect(&app);
+            let (second, _s) = connect(&app);
+            let (third, _t) = connect(&app);
+            let mut relay = app.inner.relay.lock();
+            let r = &mut *relay;
+            send(r, host, create_message(json!({"max_players":3, "wait_for_full":wait})));
+            send(r, second, join(1));
+            send(r, third, join(1));
+            let events = r.disconnect_client(host);
+            assert_eq!(delivery(&events, &[second, third], "pause")["reason"], "player_disconnected");
+            let migrated = delivery(&events, &[second], "room_join");
+            assert_eq!(migrated["role"], "host");
+            assert_eq!(migrated["player"], 1);
+            assert_eq!(delivery(&events, &[second, third], "room_update")["player_slots"], json!([1,3]));
+            if wait {
+                assert_eq!(events.len(), 3);
+                drop(relay);
+                let (replacement, _rx) = connect(&app);
+                assert_ne!(replacement, host);
+                let joined = send(&mut app.inner.relay.lock(), replacement, join(1));
+                assert_eq!(delivery(&joined, &[second, replacement, third], "room_started")["status"], "running");
+            } else {
+                assert_eq!(events.len(), 4);
+                assert_eq!(delivery(&events, &[second, third], "room_started")["player_slots"], json!([1,3]));
+            }
+        }
+    }
+
+    #[test]
     fn settings_and_slot_moves_preserve_player_identity_and_start_policy() {
         let r = &mut RelayState::default();
         send(r, 11, create_message(json!({"max_players":3,"wait_for_full":true})));

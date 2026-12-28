@@ -20,15 +20,57 @@ def _llvm(name):
     return shutil.which(name + '-18') or name
 
 
+def _inline_listing(source, flags, directory):
+    # Clang emits no per-instruction DWARF for file-scope asm. Add line
+    # directives in a second build and require identical machine instructions,
+    # addresses and symbols to the unmodified C object before using its map.
+    rows = source.read_text().splitlines(keepends=True)
+    start, = [i for i, row in enumerate(rows) if row.strip() == 'asm(']
+    end = next(i for i in range(start + 1, len(rows)) if rows[i].strip() == ');')
+    rows[start] += '    ' + json.dumps(f'.file 1 "{source.name}"\n') + '\n'
+    for i in range(start + 1, end):
+        row = rows[i].strip()
+        if row.startswith('DECL_ARMMODE('):
+            continue
+        line = json.loads(row).strip()
+        if not line or line.startswith('#') or line.endswith(':'):
+            continue
+        if '\n' in line or ';' in line or line.startswith('.'):
+            raise ValueError(f'Unsupported inline assembly on line {i + 1}')
+        rows[i] = '    ' + json.dumps(f'.loc 1 {i + 1} 0\n') + '\n' + rows[i]
+    annotated = directory / 'mapped.c'
+    annotated.write_text(''.join(rows))
+    obj = directory / 'mapped.o'
+    subprocess.run([*flags, '-c', annotated, '-o', obj], check=True)
+    return obj
+
+
+def _arm_words(dump):
+    return re.findall(r'^\s*([0-9a-f]+):\s+([0-9a-f]{8})\s', dump, re.M)
+
+
 def _assemble(root, path, variant, directory):
     source = root / path
     obj = directory / 'unit.o'
     listing = ''
     flags = []
     if variant in ARM:
-        subprocess.run([_llvm('clang'), '--target=' + ARM[variant][0], '-marm', '-mfpu=neon',
-                        '-g', '-c', path, '-o', obj], cwd=root, check=True)
+        compiler = [_llvm('clang'), '--target=' + ARM[variant][0], '-marm', '-mfpu=neon']
+        subprocess.run([*compiler, '-g', '-c', path, '-o', obj], cwd=root, check=True)
         flags = ['--triple=' + ARM[variant][0], '--mattr=+neon']
+        if source.suffix == '.c':
+            annotated = _inline_listing(source, compiler, directory)
+            listing = subprocess.check_output([_llvm('llvm-objdump'), '-drz', *flags, obj], text=True)
+            # File-scope asm has a standalone line table, no DWARF compilation
+            # unit for llvm-objdump -l to resolve.
+            listing += subprocess.check_output([_llvm('llvm-dwarfdump'), '--debug-line', annotated], text=True)
+            for image in (obj, annotated):
+                names = subprocess.check_output([_llvm('llvm-nm'), '-P', '--defined-only', image], text=True)
+                if image == obj:
+                    original = names
+                elif names != original:
+                    raise ValueError(f'Changed inline assembly symbols in {path}')
+            obj = annotated
     elif variant == 'win64-nasm':
         log = directory / 'unit.lst'
         subprocess.run(['nasm', '-f', 'win64', '-l', log, '-o', obj, path], cwd=root, check=True)
@@ -69,7 +111,15 @@ def _decode(report):
     # ARM DWARF and NASM -l give address/line pairs. llvm-ml emits a source
     # location per parsed instruction; require one-to-one with disassembly.
     if arm:
-        locations = re.findall(r'^; (?:.*/)?' + re.escape(name) + r':(\d+)\n +([\da-f]+):', dump, re.M)
+        if name.endswith('.c'):
+            if not listing or _arm_words(listing) != _arm_words(dump):
+                raise ValueError(f'Inline debug mapping changed the instruction stream in {name}')
+            if re.findall(r'^ +name: "([^"]+)"$', listing, re.M) != [name]:
+                raise ValueError(f'Unexpected inline source table in {name}')
+            locations = [(line, address) for address, line in re.findall(
+                r'^0x([0-9a-f]+) +(\d+) +0 +1 +0 +0 +0 +is_stmt *$', listing, re.M)]
+        else:
+            locations = re.findall(r'^; (?:.*/)?' + re.escape(name) + r':(\d+)\n +([\da-f]+):', dump, re.M)
     elif variant == 'win64-nasm':
         locations = re.findall(r'^ *(\d+) +([\dA-Fa-f]{8}) +', listing, re.M)
     else:
