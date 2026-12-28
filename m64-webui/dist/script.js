@@ -42,6 +42,15 @@ class MyClass {
                     this.loadCachedRom(game.dataset.cachedRomHash);
             });
         const saveStateName = document.getElementById('saveStateName');
+        const stateFile = document.getElementById('saveStateFile');
+        document.getElementById('saveStateUpload').addEventListener(
+            'click', () => stateFile.click());
+        stateFile.addEventListener('change', () => {
+            const file = stateFile.files[0];
+            stateFile.value = '';
+            if (file)
+                this.uploadManagedSaveState(file);
+        });
         for (const eventName of ['keydown', 'keyup', 'keypress'])
             saveStateName.addEventListener(
                 eventName, (event) => event.stopPropagation());
@@ -1256,8 +1265,53 @@ class MyClass {
         Module._neil_serialize();
     }
 
+    stateUploadBlocked() {
+        if (this.rivetsData.beforeEmulatorStarted || this.romLoadInProgress)
+            return 'Start the matching game to upload a save state.';
+        if (this.netplay.transport && this.netplay.role !== 'host')
+            return 'Only the host can upload or load a state during netplay.';
+        return '';
+    }
+
+    async uploadManagedSaveState(file) {
+        const upload = document.getElementById('saveStateUpload');
+        const status = document.getElementById('saveStateStatus');
+        if (upload.disabled)
+            return;
+        upload.disabled = true;
+        status.removeAttribute('data-error');
+        status.textContent = 'Checking save state…';
+        try {
+            const romKey = this.saveStateRomKey();
+            const blocked = this.stateUploadBlocked();
+            if (blocked)
+                throw new Error(blocked);
+            const state = await SaveStateFile.read(file, Module._netplay_get_state_size());
+            if (this.stateUploadBlocked() || this.saveStateRomKey() !== romKey)
+                throw new Error('The game changed. Choose the file again.');
+
+            // Compare against the core's normalized ROM ID without loading the file.
+            if (!Module._netplay_serialize_state())
+                throw new Error('The emulator is busy. Try again in a moment.');
+            const id = Module._netplay_get_state_buffer() + 12;
+            if (new TextDecoder().decode(Module.HEAPU8.subarray(id, id + 32)) !== state.romId)
+                throw new Error('This state belongs to a different game or ROM version.');
+
+            const supplied = document.getElementById('saveStateName').value.trim();
+            const name = supplied || file.name.replace(/\.(n64wasm|gz)$/i, '')
+                .replace(/^.*? - /, '');
+            await this.storeManagedSaveState(state.bytes, name);
+            document.getElementById('saveStateName').value = '';
+            status.textContent = 'State added to this device. Select Load to play it.';
+        } catch (error) {
+            status.setAttribute('data-error', '');
+            status.textContent = error.message || 'Could not import the save state.';
+        } finally {
+            upload.disabled = !!this.stateUploadBlocked();
+        }
+    }
+
     async storeManagedSaveState(bytes, name) {
-        const db = await this.openRomDatabase();
         const romKey = this.saveStateRomKey();
         const key = 'savestate:' + romKey + ':' + Date.now() + ':' +
             Math.random().toString(36).slice(2, 8);
@@ -1274,6 +1328,7 @@ class MyClass {
             bytes: bytes instanceof Uint8Array ? bytes.slice() :
                 new Uint8Array(bytes)
         };
+        const db = await this.openRomDatabase();
         await new Promise((resolve, reject) => {
             const transaction = db.transaction('N64WASMSTATES', 'readwrite');
             transaction.objectStore('N64WASMSTATES').put(record, key);
@@ -1312,6 +1367,11 @@ class MyClass {
 
     async refreshManagedSaveStates() {
         const container = document.getElementById('saveStateList');
+        const status = document.getElementById('saveStateStatus');
+        const blocked = this.stateUploadBlocked();
+        document.getElementById('saveStateUpload').disabled = !!blocked;
+        status.removeAttribute('data-error');
+        status.textContent = blocked || 'Choose a trusted .n64wasm or .gz file. Existing states are kept.';
         while (container.firstChild)
             container.removeChild(container.firstChild);
         try {
@@ -1353,6 +1413,14 @@ class MyClass {
                             error.message : 'Could not load that state');
                     });
                 });
+                const download = document.createElement('button');
+                download.type = 'button';
+                download.className = 'btn btn-sm btn-outline-light';
+                download.textContent = 'Download';
+                download.addEventListener('click', () => {
+                    const file = new Blob([state.bytes], { type: 'application/octet-stream' });
+                    saveAs(file, SaveStateFile.filename(state.romName, state.name));
+                });
                 const remove = document.createElement('button');
                 remove.className = 'btn btn-sm btn-outline-danger';
                 remove.textContent = 'Delete';
@@ -1364,7 +1432,10 @@ class MyClass {
                         toastr.error('Could not delete that state');
                     });
                 });
-                row.append(info, load, remove);
+                const actions = document.createElement('div');
+                actions.className = 'save-state-actions';
+                actions.append(load, download, remove);
+                row.append(info, actions);
                 container.appendChild(row);
             }
         } catch (error) {
@@ -1475,7 +1546,7 @@ class MyClass {
             if (!Module._neil_unserialize())
                 throw new Error('The emulator rejected the save state.');
             this.toggleSaveStateManager(false);
-            toastr.info((pending.name || 'Save state') + ' loaded');
+            toastr.info((pending.name || 'Save state') + ' loaded', undefined, { escapeHtml: true });
         } catch (error) {
             console.error('Could not apply startup save state', error);
             toastr.error('The game started, but the save state could not be loaded.');
