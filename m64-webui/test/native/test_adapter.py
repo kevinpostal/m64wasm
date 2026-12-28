@@ -258,10 +258,11 @@ int count_x(const char *s) { int n = 0; while (ISX(*s)) { n++; s++; } return n; 
 int count_y(const char *s) { int n = 0; while (*s) { n++; s++; } return n; }
 int check_errno(void) { if (ERRNO_LIKE == 0) return 1; return 0; }
 int check_errno_val(void) { if (ERRNO_LIKE == ERRVAL) return 1; return 0; }
+int check_errno_ternary(void) { return ERRNO_LIKE == ERRVAL ? 1 : 0; }
 int main(void)
 {
     return count_x("ab") != 2 || count_y("ab") != 2 || check_errno() != 1
-        || check_errno_val() != 0;
+        || check_errno_val() != 0 || check_errno_ternary() != 0;
 }
 ''')
             system = ['-isystem', str(root / 'usr' / 'include')]
@@ -290,6 +291,9 @@ int main(void)
             val_edges = {p[4].split(':')[-1] for p in points['branches']
                          if 'check_errno_val' in p[4].split(':')}
             self.assertEqual(val_edges, {'true', 'false'})
+            ternary_edges = {p[4].split(':')[-1] for p in points['branches']
+                             if 'check_errno_ternary' in p[4].split(':')}
+            self.assertEqual(ternary_edges, {'true', 'false'})
 
 
 class MultiLineMacroExpansion(unittest.TestCase):

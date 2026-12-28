@@ -203,18 +203,14 @@ def _ast_sites(ast, source, path):
         return node.get("kind") == "DefaultStmt" or any(
             has_default(child) for child in node.get("inner", ()))
 
-    def system_spelling(node):
-        # A node spelled in a system header is part of that header's macro
-        # expansion (e.g. fortified strlcpy): LLVM emits no branch records
-        # for it or for user expressions passed as its macro arguments.
-        spelling = node.get("range", {}).get("begin", {}).get("spellingLoc", {}).get("file", "")
-        return "/usr/include/" in spelling
-
-    def system_condition(node):
-        # True only when the whole spelled range is in a system header
-        # and the expansion collapses to the macro-name token (glibc
-        # isspace): a user operator on system macro operands
-        # (errno == EEXIST) spans real user tokens and keeps its branch.
+    def system_expansion(node):
+        # True only when the whole spelled range is in a system header and
+        # the expansion collapses to the macro-name token (fortified
+        # strlcpy calls, glibc isspace): LLVM emits no branch records for
+        # such subtrees or for user expressions passed as their macro
+        # arguments. A user operator on system macro operands
+        # (errno == EEXIST, ERRNO_LIKE == ERRVAL ? ...) starts at a system
+        # operand but spans real user tokens, so it keeps its branch.
         range_ = node.get("range", {})
         if not all("/usr/include/" in range_.get(end, {}).get("spellingLoc", {}).get("file", "")
                    for end in ("begin", "end")):
@@ -224,7 +220,7 @@ def _ast_sites(ast, source, path):
         return end["offset"] + end.get("tokLen", 1) - begin["offset"] == begin.get("tokLen", 1)
 
     def decisions(node):
-        if system_spelling(node):
+        if system_expansion(node):
             return
         kind = node.get("kind")
         children = node.get("inner", [])
@@ -265,7 +261,7 @@ def _ast_sites(ast, source, path):
                 yield from conditions(child)
         elif node["kind"] == "ParenExpr" and node["inner"][0].get("opcode") in ("&&", "||"):
             yield from conditions(node["inner"][0])
-        elif not system_condition(node):
+        elif not system_expansion(node):
             # A condition spelled entirely inside a system macro (glibc
             # isspace/isgraph) gets no LLVM branch; its span collapses to
             # the macro name at the call site.
