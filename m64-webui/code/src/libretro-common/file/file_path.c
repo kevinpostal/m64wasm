@@ -550,10 +550,10 @@ void fill_pathname_dir(char *in_dir, const char *in_basename,
  **/
 void fill_pathname_base(char *out, const char *in_path, size_t size)
 {
+   /* path_basename() never returns NULL for a non-NULL path (it returns
+    * the path itself, last_slash + 1, or archive_delim + 1), and a NULL
+    * path faults inside path_basename(), so no NULL fallback is needed. */
    const char     *ptr = path_basename(in_path);
-
-   if (!ptr)
-      ptr = in_path;
 
    strlcpy(out, ptr, size);
 }
@@ -609,25 +609,39 @@ void fill_pathname_basedir_noext(char *out_dir,
 bool fill_pathname_parent_dir_name(char *out_dir,
       const char *in_dir, size_t size)
 {
-   char *temp = strdup(in_dir);
-   char *last = find_last_slash(temp);
-   bool ret = false;
+   const char *last = in_dir ? find_last_slash(in_dir) : NULL;
+   const char *prev = NULL;
+   const char *p    = last;
 
-   *last = '\0';
+   if (!last)
+      return false;
 
-   in_dir = find_last_slash(temp);
-
-   if (in_dir && in_dir + 1)
+   /* Scan backward from the last slash for the preceding one; the
+    * parent directory name is the span between the two slashes.
+    * No allocation, so no strdup-failure path is needed. */
+   while (p > in_dir)
    {
-      strlcpy(out_dir, in_dir + 1, size);
-      ret = true;
+      p--;
+      if (path_char_is_slash(*p))
+      {
+         prev = p;
+         break;
+      }
    }
-   else
-      ret = false;
 
-   free(temp);
+   if (!prev)
+      return false;
 
-   return ret;
+   if (size)
+   {
+      size_t len = (size_t)(last - prev - 1);
+      size_t n   = len < size - 1 ? len : size - 1;
+
+      memcpy(out_dir, prev + 1, n);
+      out_dir[n] = '\0';
+   }
+
+   return true;
 }
 
 /**

@@ -139,3 +139,37 @@ target_sources(transferpak_test PRIVATE "${si}/../gb/gb_cart.c" "${api}/callback
 native_unit(game_controller "${si}/game_controller.c")
 target_sources(game_controller_test PRIVATE "${si}/mempak.c" "${si}/rumblepak.c" "${si}/transferpak.c"
                "${si}/../gb/gb_cart.c" "${api}/callbacks.c")
+native_unit(config_file "${src}/libretro-common/file/config_file.c")
+target_sources(config_file_test PRIVATE
+    "${src}/libretro-common/file/file_path.c"
+    "${src}/libretro-common/streams/file_stream.c"
+    "${src}/libretro-common/vfs/vfs_implementation.c"
+    "${src}/libretro-common/lists/string_list.c"
+    "${src}/libretro-common/compat/compat_strl.c"
+    "${src}/libretro-common/compat/compat_strcasestr.c")
+native_unit(file_path "${src}/libretro-common/file/file_path.c")
+target_sources(file_path_test PRIVATE
+    "${src}/libretro-common/compat/compat_strl.c"
+    "${src}/libretro-common/compat/compat_strcasestr.c")
+native_unit(rhash "${src}/libretro-common/hash/rhash.c")
+target_compile_options(rhash PRIVATE -include "${CMAKE_CURRENT_SOURCE_DIR}/endian_bindings.h")
+target_sources(rhash_test PRIVATE
+    "${src}/libretro-common/streams/file_stream.c"
+    "${src}/libretro-common/vfs/vfs_implementation.c")
+native_unit(file_stream "${src}/libretro-common/streams/file_stream.c")
+target_sources(file_stream_test PRIVATE
+    "${src}/libretro-common/vfs/vfs_implementation.c")
+set_source_files_properties("${src}/libretro-common/vfs/vfs_implementation.c"
+    PROPERTIES COMPILE_DEFINITIONS VFS_FRONTEND)
+native_unit(features_cpu "${src}/libretro-common/features/features_cpu.c")
+target_compile_options(features_cpu PRIVATE -include "${CMAKE_CURRENT_SOURCE_DIR}/timer_bindings.h")
+target_sources(features_cpu_test PRIVATE "${src}/libretro-common/compat/compat_strl.c")
+native_unit(sinc_resampler "${resamplers}/drivers/sinc_resampler.c")
+target_compile_definitions(sinc_resampler PRIVATE DONT_WANT_ARM_OPTIMIZATIONS calloc=test_calloc)
+target_compile_definitions(sinc_resampler_test PRIVATE malloc=test_malloc)
+target_sources(sinc_resampler_test PRIVATE "${src}/libretro-common/memmap/memalign.c")
+target_compile_options(sinc_resampler PRIVATE
+    -include "${CMAKE_CURRENT_SOURCE_DIR}/filter_bindings.h")
+if(NOT TEST_SSE2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|i.86)$")
+    target_compile_options(sinc_resampler PRIVATE -U__SSE__ -U__AVX__)
+endif()

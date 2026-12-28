@@ -431,7 +431,7 @@ static void SHA1PadMessage(SHA1Context *context)
     */
    context->Message_Block[context->Message_Block_Index++] = 0x80;
 
-   if (context->Message_Block_Index > 55)
+   if (context->Message_Block_Index > 56)
    {
       while(context->Message_Block_Index < 64)
          context->Message_Block[context->Message_Block_Index++] = 0;

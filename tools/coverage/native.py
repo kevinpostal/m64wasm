@@ -203,7 +203,16 @@ def _ast_sites(ast, source, path):
         return node.get("kind") == "DefaultStmt" or any(
             has_default(child) for child in node.get("inner", ()))
 
+    def system_spelling(node):
+        # A node spelled in a system header is part of that header's macro
+        # expansion (e.g. fortified strlcpy): LLVM emits no branch records
+        # for it or for user expressions passed as its macro arguments.
+        spelling = node.get("range", {}).get("begin", {}).get("spellingLoc", {}).get("file", "")
+        return "/usr/include/" in spelling
+
     def decisions(node):
+        if system_spelling(node):
+            return
         kind = node.get("kind")
         children = node.get("inner", [])
         if kind == "CaseStmt":
@@ -277,6 +286,10 @@ def _span(region):
 # builds and executable macros have independent inventory obligations.
 HEADER_TARGETS = {
     "m64-webui/code/src/libretro-common/include/string/stdstring.h": "audio_resampler",
+    "m64-webui/code/src/libretro-common/include/retro_endianness.h": "rhash",
+    "m64-webui/code/src/libretro-common/include/filters.h": "sinc_resampler",
+    "m64-webui/code/src/libretro-common/include/retro_math.h": "sinc_resampler",
+    "m64-webui/code/src/libretro-common/include/retro_timers.h": "features_cpu",
     "m64-webui/code/src/Graphics/3dmath.h": "3dmaths",
     "m64-webui/code/src/libretro-common/include/retro_miscellaneous.h": "3dmaths",
     "m64-webui/code/src/mupen64plus-core/src/main/util.h": "config",
@@ -376,12 +389,24 @@ def normalize(root: Path, out: Path, paths: list[str], variant: str) -> dict:
                                                 (root / targets[target]).read_bytes(), file, data)
                 continue
             if path.endswith(".h") and not file["summary"]["lines"]["count"] and not file["branches"]:
+                if path in paths:
+                    records[path] = {"lines": [], "functions": [], "branches": [],
+                                     "na": {"lines": "Macro-only on this target; no emitted sites",
+                                            "functions": "Macro-only on this target; no emitted sites",
+                                            "branches": "Macro-only on this target; no emitted sites"}}
                 continue
             if path not in paths or path in records:
                 raise ValueError(f"Unexpected native file or shared map: {path}")
             source = (root / path).read_bytes()
             bodies = _ast_sites(ast, source, path)
             records[path] = _normalize_file(file, bodies, data, source)
+        # A macro-only header may not appear in the export at all.
+        for path in paths:
+            if path in HEADER_TARGETS and HEADER_TARGETS[path] == target and path not in records:
+                records[path] = {"lines": [], "functions": [], "branches": [],
+                                 "na": {"lines": "Macro-only on this target; no emitted sites",
+                                        "functions": "Macro-only on this target; no emitted sites",
+                                        "branches": "Macro-only on this target; no emitted sites"}}
     return records
 
 
@@ -413,9 +438,13 @@ def _normalize_file(file, bodies, data, source):
         for region in function["regions"]:
             # An expansion may refer back to a macro defined in the same
             # source. It appears in file segments, but not function totals.
+            # A multi-line macro definition contributes every spanned line:
+            # LLVM's summary excludes the whole definition span, while the
+            # segment-less continuation lines inside function bodies stay.
             if (region[5] and function["filenames"][region[5]] == file["filename"]
-                    and region[7] == 0 and region[0] == region[2]):
-                expansions[region[0]] += region[4]
+                    and region[7] == 0):
+                for line in range(region[0], region[2] + 1):
+                    expansions[line] += region[4]
         for branch in function["branches"]:
             if branch[7:] != [0, 4]:
                 raise ValueError(f"Unsupported branch mapping in {name}")

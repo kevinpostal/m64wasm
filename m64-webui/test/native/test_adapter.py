@@ -171,3 +171,111 @@ int main(void) { return pick(1) != PICK_RESULT; }
                   b'#ifdef REAL\n'
                   b'#endif\n')
         self.assertEqual(native._directive_lines(source), {9, 10})
+
+
+class SystemMacroArguments(unittest.TestCase):
+    def test_system_macro_argument_ternary_has_no_branch_but_plain_one_does(self):
+        # A user ternary passed as an argument to a macro spelled in a
+        # system header (fortified strlcpy on macOS) gets no LLVM branch
+        # record and must not be an AST obligation; the same ternary in
+        # plain code, and a condition from a project-header macro, remain
+        # obligations with both edges mapped.
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / 'usr' / 'include').mkdir(parents=True)
+            (root / 'usr' / 'include' / 'fake_copy.h').write_text(
+                'void real_copy(char *dst, const char *src, unsigned long size);\n'
+                '#define COPY(dst, src, size) real_copy((dst), (src), (size))\n')
+            (root / 'proj.h').write_text('#define ACTIVE(v) ((v) & 1)\n')
+            code = root / 'control.c'
+            code.write_text('''#include <fake_copy.h>
+#include "proj.h"
+void real_copy(char *dst, const char *src, unsigned long size)
+{
+    for (unsigned long i = 0; i < size; i++)
+        dst[i] = src[i];
+}
+int pick(const char *home, int use_home)
+{
+    char buf[1] = "";
+    COPY(buf, use_home ? home : "", sizeof(buf));
+    return buf[0];
+}
+int plain(const char *home, int use_home) { return use_home ? home[0] : 0; }
+int gated(int value) { if (ACTIVE(value)) return 1; return 0; }
+int main(void)
+{
+    const char *home = "x";
+    return pick(home, 1) != 'x' || plain(home, 0) != 0
+        || gated(1) != 1 || gated(0) != 0;
+}
+''')
+            binary, profile, merged = root / 'unit', root / 'raw.profraw', root / 'merged.profdata'
+            system = ['-isystem', str(root / 'usr' / 'include')]
+            subprocess.run([native._tool('clang'), '-O0', '-g', '-fcoverage-mapping',
+                            '-fprofile-instr-generate', *system, code, '-o', binary], check=True)
+            subprocess.run([binary], env=dict(os.environ, LLVM_PROFILE_FILE=str(profile)), check=True)
+            subprocess.run([native._tool('llvm-profdata'), 'merge', '-sparse', profile, '-o', merged], check=True)
+            report = json.loads(subprocess.check_output(
+                [native._tool('llvm-cov'), 'export', binary, f'-instr-profile={merged}']))['data'][0]
+            file = {Path(f['filename']).name: f for f in report['files']}[code.name]
+            ast = json.loads(subprocess.check_output(
+                [native._tool('clang'), '-fsyntax-only', '-Xclang', '-ast-dump=json', *system, code]))
+            bodies = native._ast_sites(ast, code.read_bytes(), code.name)
+            copy_line = code.read_text().splitlines().index(
+                '    COPY(buf, use_home ? home : "", sizeof(buf));') + 1
+            self.assertFalse(any(site[0] == copy_line for site in bodies['pick'][1]))
+            plain_line = code.read_text().splitlines().index(
+                'int plain(const char *home, int use_home) { return use_home ? home[0] : 0; }') + 1
+            self.assertTrue(any(site[0] == plain_line for site in bodies['plain'][1]))
+            # Normalization must succeed (the macro-argument ternary is not
+            # unmapped), while plain and project-macro conditions keep
+            # both mapped edges.
+            points = native._normalize_file(file, bodies, report, code.read_bytes())
+            plain_edges = {p[4].split(':')[-1] for p in points['branches']
+                           if 'plain' in p[4].split(':')}
+            self.assertEqual(plain_edges, {'true', 'false'})
+            gated_edges = {p[4].split(':')[-1] for p in points['branches']
+                           if 'gated' in p[4].split(':')}
+            self.assertEqual(gated_edges, {'true', 'false'})
+
+
+class MultiLineMacroExpansion(unittest.TestCase):
+    def test_multiline_macro_definition_span_reconciles(self):
+        # A multi-line macro defined in the same file, instantiated by two
+        # functions: LLVM's summary excludes the whole definition span
+        # (outside every body), while segment-less continuation lines
+        # inside bodies remain counted. The definition lines stay in the
+        # report with summed instance counts (1 + 2).
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            code = root / 'control.c'
+            code.write_text('''#define TWICE(a, b) \\
+    (((a) & 0xff) + \\
+     (((b) & 0xff) << 8))
+int first(int x) { return TWICE(x, 1) +
+    x; }
+int second(int x) { return TWICE(x, 2); }
+int main(void) { return first(3) != 262 || second(4) != 516 || second(4) != 516; }
+''')
+            binary, profile, merged = root / 'unit', root / 'raw.profraw', root / 'merged.profdata'
+            subprocess.run([native._tool('clang'), '-O0', '-g', '-fcoverage-mapping',
+                            '-fprofile-instr-generate', code, '-o', binary], check=True)
+            subprocess.run([binary], env=dict(os.environ, LLVM_PROFILE_FILE=str(profile)), check=True)
+            subprocess.run([native._tool('llvm-profdata'), 'merge', '-sparse', profile, '-o', merged], check=True)
+            report = json.loads(subprocess.check_output(
+                [native._tool('llvm-cov'), 'export', binary, f'-instr-profile={merged}']))['data'][0]
+            file = {Path(f['filename']).name: f for f in report['files']}[code.name]
+            self.assertEqual(file['summary']['lines'], {'count': 4, 'covered': 4, 'percent': 100.0})
+            ast = json.loads(subprocess.check_output(
+                [native._tool('clang'), '-fsyntax-only', '-Xclang', '-ast-dump=json', code]))
+            bodies = native._ast_sites(ast, code.read_bytes(), code.name)
+            points = native._normalize_file(file, bodies, report, code.read_bytes())
+            self.assertEqual({p[0]: p[-1] for p in points['lines']},
+                             {2: 3, 3: 3, 4: 1, 5: 1, 6: 2, 7: 1})
+            # Deleting the definition-span segments must fail closed: the
+            # expansion regions still demand lines 2-3 at summed hits.
+            broken = {**file, 'segments': [s for s in file['segments'] if s[0] not in (2, 3)]}
+            fresh = native._ast_sites(ast, code.read_bytes(), code.name)
+            with self.assertRaisesRegex(ValueError, 'Inconsistent macro expansion counts'):
+                native._normalize_file(broken, fresh, report, code.read_bytes())
