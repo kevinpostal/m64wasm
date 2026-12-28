@@ -229,8 +229,10 @@ class MyClass {
 
         //backup sram event
         if (text.includes('writing game.savememory')){
+            const game = myClass.activeRomName || myClass.rom_name;
+            const bytes = FS.readFile('/game.savememory');
             setTimeout(() => {
-                myClass.SaveSram();
+                myClass.SaveSram(game, bytes);
             }, 100);
         }
     }
@@ -345,6 +347,11 @@ class MyClass {
     beginRomLoad(message) {
         if (this.romLoadInProgress)
             return false;
+        // A failed file read or download leaves the previous game running.
+        if (!this.rivetsData.beforeEmulatorStarted) {
+            const { rom_name, rom_display_name, romSource, romSourceUrl, romShareable } = this;
+            this.previousRom = { rom_name, rom_display_name, romSource, romSourceUrl, romShareable };
+        }
         this.hideRomLibrary();
         this.requestPersistentRomStorage();
         this.romLoadInProgress = true;
@@ -458,6 +465,7 @@ class MyClass {
     }
 
     finishRomLoadControls() {
+        this.previousRom = null;
         this.romLoadInProgress = false;
         for (const id of [
             'btnPlayGame', 'btnUploadRom', 'btnLoadRomAndSaveState'
@@ -516,6 +524,8 @@ class MyClass {
     }
 
     failRomLoad(message) {
+        if (this.previousRom)
+            Object.assign(this, this.previousRom);
         this.pendingManagedState = null;
         this.finishRomLoadControls();
         if (this.netplay)
@@ -941,6 +951,7 @@ class MyClass {
     }
 
     showEmulatorCanvas() {
+        this.activeRomName = this.rom_name;
         const title = this.netplay.displayGameName().replace(/_+/g, ' ');
         for (const element of document.querySelectorAll('[data-focus-title]'))
             element.textContent = title;
@@ -2027,7 +2038,7 @@ class MyClass {
     }
 
     async LoadSram() {
-
+        const game = this.rom_name;
         return new Promise(function (resolve, reject) {
             var request = indexedDB.open('N64WASMDB');
             try
@@ -2035,12 +2046,15 @@ class MyClass {
                 request.onsuccess = function (ev) {
                     var db = ev.target.result;
                     var romStore = db.transaction("N64WASMSTATES", "readwrite").objectStore("N64WASMSTATES");
-                    var rom = romStore.get(myClass.rom_name + '.sram');
+                    var rom = romStore.get(game + '.sram');
                     rom.onsuccess = function (event) {
                         if (rom.result)
                         {
                             let byteArray = rom.result; //Uint8Array
                             FS.writeFile('/game.savememory', byteArray);
+                        } else if (FS.analyzePath('/game.savememory').exists) {
+                            // MEMFS survives a ROM switch, even for a fresh game.
+                            FS.unlink('/game.savememory');
                         }
                         resolve();
                     };
@@ -2058,16 +2072,16 @@ class MyClass {
 
     }
 
-    SaveSram() {
-
-        let data = FS.readFile('/game.savememory'); //this is a Uint8Array
+    SaveSram(game, data) {
+        game = game || this.activeRomName || this.rom_name;
+        data = data || FS.readFile('/game.savememory');
 
         return new Promise(function (resolve) {
             var request = indexedDB.open('N64WASMDB');
             request.onsuccess = function (ev) {
                 var db = ev.target.result;
                 var romStore = db.transaction("N64WASMSTATES", "readwrite").objectStore("N64WASMSTATES");
-                var addRequest = romStore.put(data, myClass.rom_name + '.sram');
+                var addRequest = romStore.put(data, game + '.sram');
                 addRequest.onsuccess = function () {
                     console.log('sram added');
                     resolve(true);

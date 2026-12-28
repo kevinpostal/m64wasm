@@ -104,6 +104,38 @@ function sessionFixture(t) {
     return { transport, start: queue.shift(), shutdown, writes, closed };
 }
 
+test('closing during stream creation or the initial write cannot reopen a cancelled connection', async t => {
+    for (const step of ['create', 'write']) {
+        const entered = Promise.withResolvers();
+        const resume = Promise.withResolvers();
+        const pause = () => { entered.resolve(); return resume.promise; };
+        let writes = 0;
+        class Session {
+            ready = Promise.resolve();
+            async createBidirectionalStream() {
+                if (step === 'create') await pause();
+                return { writable: { getWriter: () => ({
+                    write() { writes++; return pause(); },
+                    close() {}
+                }) } };
+            }
+            close() {}
+        }
+        const { Transport, queue } = browser(t, { WebTransport: Session });
+        const transport = new Transport('relay.example');
+        let opened = false;
+        transport.onopen = () => { opened = true; };
+        const start = queue.shift()();
+        await entered.promise;
+        transport.close();
+        resume.resolve();
+        await start;
+        assert.equal(transport.readyState, 3);
+        assert.equal(writes, step === 'create' ? 0 : 1);
+        assert.equal(opened, false);
+    }
+});
+
 test('invalid framing before error subscription closes and releases the reader', async t => {
     const { transport, start } = sessionFixture(t);
     await start();

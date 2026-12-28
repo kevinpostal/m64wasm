@@ -134,9 +134,13 @@ class N64DedicatedNetplayTransport {
             if (this.session !== session || this.readyState >= 2)
                 return;
             const stream = await session.createBidirectionalStream();
+            if (this.session !== session || this.readyState >= 2)
+                return;
             this.streamWriter = stream.writable.getWriter();
             await this.streamWriter.write(
                 new Uint8Array([0x4e, 0x36, 0x34, 0x57, 0x01]));
+            if (this.session !== session || this.readyState >= 2)
+                return;
             if (session.datagrams && session.datagrams.writable &&
                 session.datagrams.readable) {
                 this.datagramWriter = session.datagrams.writable.getWriter();

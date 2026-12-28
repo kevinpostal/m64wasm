@@ -43,21 +43,24 @@ test('desktop and mobile actions distinguish local, cloud, upload, load and save
     dom.window.myApp = dom.window.myClass = app;
     const actions = {
         btnPlayGame: 'loadRom', btnUploadRom: 'uploadBrowse', 'Load ROM': 'requestRomLoad',
-        'Browse saved ROMs': 'showRomLibrary', btnRemap: 'showRemapModal',
-        'Save state': ['openSaveStateManager', 'save'], 'Load state': ['openSaveStateManager', 'load'],
-        'Zoom in': 'zoomIn', 'Zoom out': 'zoomOut', Fullscreen: 'fullscreen', Settings: 'showSettingsModal',
+        focusLibrary: 'showRomLibrary', 'Game library': 'showRomLibrary', btnRemap: 'showRemapModal',
+        'Save states': ['openSaveStateManager', 'save'], 'Load state': ['openSaveStateManager', 'load'],
+        focusZoomIn: 'zoomIn', focusZoomOut: 'zoomOut', Fullscreen: 'fullscreen', Settings: 'showSettingsModal',
         Login: 'loginModal', Logout: 'logout', Submit: 'loginSubmit',
         btnUploadEep: 'uploadEepBrowse', btnUploadSra: 'uploadSraBrowse', btnUploadFla: 'uploadFlaBrowse',
         btnLoadRomAndSaveState: 'loadRomAndSavestate', romLibraryBack: 'hideRomLibrary',
         romLoadingDismiss: 'dismissLoadingStatus', Close: ['toggleSaveStateManager', false],
         Save: 'saveManagedState', Netplay: 'showPanel', Controls: 'showRemapModal',
-        'Save states': 'toggleSaveStateManager', 'Save Cloud': 'saveCloud', 'Load Cloud': 'loadCloud',
-        '2x Speed': 'toggleDoubleSpeed', Hide: 'hideMobileMenu'
+        'Mobile save states': 'toggleSaveStateManager', 'Save Cloud': 'saveCloud', 'Load Cloud': 'loadCloud',
+        '2x Speed': 'toggleDoubleSpeed', hideMobileMenu: 'hideMobileMenu'
     };
     const seen = [];
     for (const el of document.querySelectorAll('button[onclick]')) {
         if (el.closest('#buttonsModal')) continue;
-        const label = el.id || el.getAttribute('aria-label') || el.textContent.trim();
+        const copy = el.cloneNode(true);
+        copy.querySelectorAll('[aria-hidden="true"]').forEach(icon => icon.remove());
+        let label = el.id || el.getAttribute('aria-label') || copy.textContent.trim();
+        if (label === 'Save states' && !el.hasAttribute('aria-haspopup')) label = 'Mobile save states';
         const expected = actions[label];
         assert.ok(expected, label);
         const [name, ...args] = Array.isArray(expected) ? expected : [expected];
@@ -66,5 +69,5 @@ test('desktop and mobile actions distinguish local, cloud, upload, load and save
         assert.deepEqual(commands.splice(0), [[name, ...args]], label);
         seen.push(label);
     }
-    assert.deepEqual(seen.sort(), [...Object.keys(actions), 'Load ROM', '2x Speed'].sort());
+    assert.deepEqual(seen.sort(), [...Object.keys(actions), 'Load ROM', '2x Speed', 'Save states'].sort());
 });

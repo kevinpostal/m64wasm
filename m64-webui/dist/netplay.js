@@ -1645,7 +1645,11 @@ class N64Netplay {
 
     async readRomDownload(response, gameName) {
         const total = Number(response.headers.get('content-length'));
-        const expected = Number.isFinite(total) && total > 0 ? total : 0;
+        // Fetch decodes the body, while Content-Length counts encoded bytes.
+        const encoding = response.headers.get('content-encoding');
+        // Cross-origin servers can expose the length but hide the encoding.
+        const expected = (encoding === 'identity' || (!encoding && response.type !== 'cors')) &&
+            Number.isFinite(total) && total > 0 ? total : 0;
         if (!response.body || typeof response.body.getReader !== 'function') {
             this.updateJoinProgress(
                 'Downloading ' + gameName + '…',

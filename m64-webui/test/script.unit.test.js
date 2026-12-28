@@ -67,6 +67,8 @@ async function setup(t, { docker = false, roms = [], storage = {}, prepare } = {
     const { window: w } = dom;
     t.after(() => w.close());
     const { document, localStorage } = w;
+    w.HTMLDialogElement.prototype.showModal ??= function () { this.open = true; };
+    w.HTMLDialogElement.prototype.close ??= function () { this.open = false; };
     const tick = clock(w);
     const id = name => document.getElementById(name);
     const click = el => runHandler(dom, el, 'onclick', new w.MouseEvent('click'));
@@ -80,6 +82,7 @@ async function setup(t, { docker = false, roms = [], storage = {}, prepare } = {
     w.toastr = Object.fromEntries(['error', 'success', 'info'].map(type =>
         [type, text => messages.push([type, text])]));
     w.N64Netplay = class {
+        displayGameName() { return w.myApp.rom_display_name || w.myApp.rom_name; }
         updatePanel = record('panel');
         cancelPendingRomJoin = record('cancel');
         armJoinWatchdog = record('watchdog');
@@ -89,6 +92,8 @@ async function setup(t, { docker = false, roms = [], storage = {}, prepare } = {
         async prepareCompatibility() { this.romHash = hash; }
     };
     w.FS = {
+        analyzePath: path => ({ exists: files.has(path) }),
+        unlink: path => files.delete(path),
         writeFile: (path, bytes) => files.set(path, bytes),
         readFile: path => files.get(path)
     };
@@ -565,9 +570,9 @@ test('file selection and drag/drop ignore empty and duplicate uploads and reset 
         assert.equal(drop.dispatchEvent(ev), false);
     }
     drag('dragenter');
-    assert.equal(drop.style.backgroundColor, 'lightblue');
+    assert.equal(drop.classList.contains('is-dragging'), true);
     drag('dragleave');
-    assert.equal(drop.style.backgroundColor, 'inherit');
+    assert.equal(drop.classList.contains('is-dragging'), false);
     for (const select of [files => {
         const target = { files, value: 'file' };
         app.uploadRom({ currentTarget: target });
@@ -795,7 +800,7 @@ test('library gates switching during initialization, local loading and guest ses
     assert.equal(app.romLoadInProgress, false);
     app.showRomLibrary();
     app.hideRomLibrary();
-    assert.equal(app.romLibraryVisible, false);
+    assert.equal(id('romLibrary').open, false);
     data.moduleInitializing = false;
     data.beforeEmulatorStarted = false;
     net.transport = {};
@@ -803,7 +808,7 @@ test('library gates switching during initialization, local loading and guest ses
     const opened = nextCall(app, 'refreshRomLibrary');
     app.showRomLibrary();
     await opened;
-    assert.equal(id('canvasDiv').style.display, 'none');
+    assert.equal(id('romLibrary').open, true);
     assert.equal(button().disabled, true);
     assert.match(id('romLibraryStatus').textContent, /host controls game/);
     await app.loadCachedRom(hash);
@@ -821,12 +826,12 @@ test('library gates switching during initialization, local loading and guest ses
     assert.equal(events.filter(([name]) => name === 'room').length, 1);
     app.endRomLoad();
     app.hideRomLibrary();
-    assert.equal(id('canvasDiv').style.display, 'block');
+    assert.equal(id('romLibrary').open, false);
     net.transport = null;
     const local = nextCall(app, 'refreshRomLibrary');
     app.showRomLibrary();
     await local;
-    assert.match(id('romLibraryIntroduction').textContent, /Choose a saved ROM/);
+    assert.equal(button().disabled, false);
     const refreshed = nextCall(app, 'refreshRomLibrary');
     await app.loadCachedRom('unknown');
     await refreshed;
@@ -885,7 +890,7 @@ test('the state manager isolates typing, saves a snapshot under a bounded name, 
     app.saveManagedState();
     assert.ok(!events.some(([name]) => name === 'serialize'));
     app.toggleSaveStateManager();
-    assert.equal(id('saveStateManager').hidden, true);
+    assert.equal(id('saveStateManager').open, false);
     data.beforeEmulatorStarted = false;
     app.rom_name = 'game.z64';
     const opened = nextCall(app, 'refreshManagedSaveStates');
@@ -920,7 +925,7 @@ test('the state manager isolates typing, saves a snapshot under a bounded name, 
     const states = await app.managedSaveStates(false);
     assert.deepEqual(Array.from(states, state => state.name), ['Second', 'x'.repeat(40)]);
     assert.deepEqual([...states[1].bytes], [1, 0, 255]);
-    const remove = list.querySelectorAll('button')[1];
+    const remove = list.querySelector('.btn-outline-danger');
     w.confirm = () => false;
     remove.click();
     assert.equal((await app.managedSaveStates(false)).length, 2);
@@ -1006,7 +1011,7 @@ test('startup save requires its cached ROM and applies once only after the emula
         return true;
     };
     await app.loadManagedSaveState(state.key);
-    assert.equal(id('saveStateManager').hidden, true);
+    assert.equal(id('saveStateManager').open, false);
     assert.equal(app.romSource, 'browser-cache');
     mod.print('Emulator preparing');
     tick(500);
@@ -1029,6 +1034,44 @@ test('startup save requires its cached ROM and applies once only after the emula
     app.LoadEmulator = async () => false;
     await app.loadManagedSaveState(state.key);
     assert.equal(app.pendingManagedState, null);
+});
+
+test('a delayed save stays with the game that wrote it and a new game starts without its SRAM', async t => {
+    const { app, mod, files, data, tick, w } = await setup(t);
+    data.beforeEmulatorStarted = false;
+    app.rom_name = 'original.z64';
+    app.showEmulatorCanvas();
+    const path = '/game.savememory';
+    files.set(path, new w.Uint8Array([1, 2]));
+    const saved = nextCall(app, 'SaveSram');
+    mod.print('writing game.savememory');
+    app.beginRomLoad('Switch');
+    app.rom_name = 'next.z64';
+    await app.LoadSram();
+    assert.equal(files.has(path), false);
+    app.showEmulatorCanvas();
+    app.endRomLoad();
+    files.set(path, new w.Uint8Array([3, 4]));
+    tick(100);
+    assert.equal(await saved, true);
+    await app.LoadSram();
+    assert.equal(files.has(path), false);
+    app.rom_name = 'original.z64';
+    await app.LoadSram();
+    assert.deepEqual([...files.get(path)], [1, 2]);
+});
+
+test('rejecting an unsupported replacement preserves the running game identity', async t => {
+    const { app, data } = await setup(t);
+    data.beforeEmulatorStarted = false;
+    app.rom_name = 'original.z64';
+    app.rom_display_name = 'Original';
+    app.beginRomLoad('Switch');
+    app.rom_name = 'other.zip';
+    app.rom_display_name = 'Other';
+    assert.equal(await app.replaceEmulatorRom(new Uint8Array()), false);
+    assert.equal(app.rom_name, 'original.z64');
+    assert.equal(app.rom_display_name, 'Original');
 });
 
 test('legacy saves use ROM-specific keys and SRAM writes wait for the core notification', async t => {
@@ -1252,9 +1295,9 @@ test('canvas zoom is bounded, fullscreen uses the available API, and pointer cap
     const { app, data, id, document, events } = await setup(t);
     const canvas = id('canvas');
     for (let i = 0; i < 5; i++) app.zoomIn();
-    assert.equal(canvas.style.getPropertyValue('--emulator-width'), '1280px');
+    assert.equal(id('canvasDiv').style.getPropertyValue('--emulator-size'), '100%');
     for (let i = 0; i < 7; i++) app.zoomOut();
-    assert.equal(canvas.style.getPropertyValue('--emulator-width'), '320px');
+    assert.equal(id('canvasDiv').style.getPropertyValue('--emulator-size'), '50%');
     app.fullscreen();
     assert.deepEqual(events.at(-1), ['log', 'full screen failed']);
     const calls = [];
@@ -1307,17 +1350,17 @@ test('loading and error recovery still release controls without the optional pro
     data.beforeEmulatorStarted = false;
     for (const name of ['romLoadingLog', 'romLoadingElapsed', 'romLoadingTitle', 'romLoadingDismiss',
         'romLoadingPercent', 'romLoadingMessage', 'romLoadingDetail', 'btnPlayGame', 'romLibraryHeading',
-        'romLibraryIntroduction', 'romLibraryBackRow', 'romLibraryStatus', 'saveStateManagerTitle',
+        'romLibraryStatus', 'saveStateManagerTitle',
         'saveStateCreate', 'buttonsModalTitle']) id(name).remove();
     app.showSettingsModal();
     assert.equal(data.remapOptions, true);
     const rendered = nextCall(app, 'refreshManagedSaveStates');
     app.openSaveStateManager('load');
     await rendered;
-    assert.equal(id('saveStateManager').hidden, false);
+    assert.equal(id('saveStateManager').open, true);
     app.showRomLibrary();
     app.hideRomLibrary();
-    assert.equal(id('canvasDiv').style.display, 'block');
+    assert.equal(id('romLibrary').open, false);
     assert.equal(app.beginRomLoad('Reading…'), true);
     app.updateGameBootProgress('Loading', 80);
     assert.equal(id('romLoadingProgress').style.width, '80%');
@@ -1336,7 +1379,7 @@ test('loading and error recovery still release controls without the optional pro
     assert.equal(id('btnUploadRom').disabled, false);
     assert.equal(app.romLoadInProgress, false);
     await app.refreshRomLibrary();
-    assert.equal(id('canvasDiv').style.display, 'block');
+    assert.equal(id('romLibrary').open, false);
 });
 
 test('a blocked schema upgrade completes once the other tab releases its handle', async t => {
@@ -1419,7 +1462,7 @@ test('aborted IndexedDB reads do not leak partial ROMs, lists, counts or stale s
     assert.deepEqual(messages.at(-1), ['error', 'Could not save state']);
     w.confirm = () => true;
     const rejected = nextCall(w.toastr, 'error');
-    id('saveStateList').querySelectorAll('button')[1].click();
+    id('saveStateList').querySelector('.btn-outline-danger').click();
     await rejected;
     assert.deepEqual(messages.at(-1), ['error', 'Could not delete that state']);
     db.transaction = transaction;
