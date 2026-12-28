@@ -114,36 +114,99 @@ function sessionFixture(t, { preload = true } = {}) {
     return { transport, start: queue.shift(), shutdown, writes, closed };
 }
 
+async function pausedHandshake(t, step) {
+    const entered = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    const shutdown = Promise.withResolvers();
+    const pause = () => { entered.resolve(); return resume.promise; };
+    const writes = [];
+    const events = [];
+    const connections = [];
+    const closeCalls = [];
+    class Session {
+        ready = step === 'ready' ? pause() : Promise.resolve();
+        closed = shutdown.promise;
+        async createBidirectionalStream() {
+            if (step === 'create') await pause();
+            return {
+                readable: new ReadableStream({ start(controller) { controller.close(); } }),
+                writable: { getWriter: () => ({
+                    write(data) {
+                        writes.push([...data]);
+                        if (step === 'write') return pause();
+                    },
+                    close() {}
+                }) }
+            };
+        }
+        close({ closeCode, reason }) { closeCalls.push([closeCode, reason]); }
+    }
+    class Socket {
+        constructor(url) { connections.push(url); }
+        close(code, reason) { this.onclose({ code, reason }); }
+    }
+    const { Transport, queue } = browser(t, { WebTransport: Session, WebSocket: Socket });
+    const transport = new Transport('relay.example/room');
+    transport.onopen = () => events.push(transport.transportName);
+    transport.onerror = () => events.push('error');
+    transport.onclose = ({ code, reason }) => events.push([code, reason]);
+    const start = queue.shift()();
+    await entered.promise;
+    return { transport, start, resume, shutdown, writes, events, connections, closeCalls };
+}
+
 test('closing during stream creation or the initial write cannot reopen a cancelled connection', async t => {
     for (const step of ['create', 'write']) {
-        const entered = Promise.withResolvers();
-        const resume = Promise.withResolvers();
-        const pause = () => { entered.resolve(); return resume.promise; };
-        let writes = 0;
-        class Session {
-            ready = Promise.resolve();
-            async createBidirectionalStream() {
-                if (step === 'create') await pause();
-                return { writable: { getWriter: () => ({
-                    write() { writes++; return pause(); },
-                    close() {}
-                }) } };
-            }
-            close() {}
-        }
-        const { Transport, queue } = browser(t, { WebTransport: Session });
-        const transport = new Transport('relay.example');
-        let opened = false;
-        transport.onopen = () => { opened = true; };
-        const start = queue.shift()();
-        await entered.promise;
-        transport.close();
+        const { transport, start, resume, shutdown, writes, events, connections, closeCalls } =
+            await pausedHandshake(t, step);
+        transport.close(9, 'cancel');
+        shutdown.reject(new Error('late session failure'));
         resume.resolve();
         await start;
         assert.equal(transport.readyState, 3);
-        assert.equal(writes, step === 'create' ? 0 : 1);
-        assert.equal(opened, false);
+        assert.deepEqual(writes, step === 'create' ? [] : [[78, 54, 52, 87, 1]]);
+        assert.deepEqual(events, [[9, 'cancel']]);
+        assert.deepEqual(closeCalls, [[9, 'cancel']]);
+        assert.deepEqual(connections, []);
     }
+});
+
+test('remote shutdown during the handshake falls back before delayed setup resumes', async t => {
+    for (const step of ['ready', 'create', 'write']) {
+        for (const method of ['resolve', 'reject']) {
+            const { transport, start, resume, shutdown, writes, events, connections, closeCalls } =
+                await pausedHandshake(t, step);
+            shutdown[method](method === 'resolve' ?
+                { closeCode: 43, reason: 'EOF' } : new Error('connection reset'));
+            await new Promise(resolve => setImmediate(resolve));
+            assert.deepEqual(connections, ['wss://relay.example/room']);
+            assert.equal(transport.readyState, 0);
+            assert.deepEqual(events, []);
+            transport.socket.onopen({});
+            resume.resolve();
+            await start;
+            assert.equal(transport.readyState, 1);
+            assert.deepEqual(writes, step === 'write' ? [[78, 54, 52, 87, 1]] : []);
+            assert.deepEqual(closeCalls, []);
+            assert.deepEqual(connections, ['wss://relay.example/room']);
+            transport.close(9, 'done');
+            assert.deepEqual(events, ['websocket', [9, 'done']]);
+        }
+    }
+});
+
+test('late session rejection after a failed preface cannot close the fallback socket', async t => {
+    const { transport, start, resume, shutdown, events, connections, closeCalls } =
+        await pausedHandshake(t, 'write');
+    resume.reject(new Error('preface failed'));
+    await start;
+    transport.socket.onopen({});
+    shutdown.reject(new Error('stale failure'));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(transport.readyState, 1);
+    assert.deepEqual(events, ['websocket']);
+    assert.deepEqual(closeCalls, [[0, 'falling back to WebSocket']]);
+    assert.deepEqual(connections, ['wss://relay.example/room']);
 });
 
 test('closing from a packet listener stops each reader before consuming the next packet', async t => {

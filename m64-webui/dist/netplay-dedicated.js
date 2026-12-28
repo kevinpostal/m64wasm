@@ -123,6 +123,14 @@ class N64DedicatedNetplayTransport {
                     requireUnreliable: false
                 });
             this.session = session;
+            // Either session promise can reject first. A close during setup
+            // must invalidate the session before the next await resumes.
+            session.closed?.then(
+                (details) => this.webTransportClosed(session, details),
+                (error) => this.webTransportClosed(session, {
+                    closeCode: 0,
+                    reason: error && error.message || 'WebTransport closed'
+                }));
             let readyTimer;
             await Promise.race([
                 session.ready,
@@ -150,12 +158,6 @@ class N64DedicatedNetplayTransport {
             this.transportName = 'webtransport';
             this.readyState = 1;
             this.readWebTransport(stream.readable, session);
-            session.closed.then(
-                (details) => this.webTransportClosed(session, details),
-                (error) => this.webTransportClosed(session, {
-                    closeCode: 0,
-                    reason: error && error.message || 'WebTransport closed'
-                }));
             if (this.onopen)
                 this.onopen({ type: 'open', transport: 'webtransport' });
         } catch (error) {
@@ -171,13 +173,17 @@ class N64DedicatedNetplayTransport {
                     // The failed handshake may already have closed the session.
                 }
             }
-            this.session = null;
-            this.streamWriter = null;
-            this.datagramWriter = null;
-            // HTTPS endpoints are intentionally deployable before HTTP/3 is
-            // enabled; retain a transparent secure-WebSocket fallback.
-            this.openWebSocket(true);
+            this.fallbackToWebSocket();
         }
+    }
+
+    fallbackToWebSocket() {
+        // HTTPS endpoints are intentionally deployable before HTTP/3 is
+        // enabled; retain a transparent secure-WebSocket fallback.
+        this.session = null;
+        this.streamWriter = null;
+        this.datagramWriter = null;
+        this.openWebSocket(true);
     }
 
     async readWebTransport(readable, session) {
@@ -270,6 +276,10 @@ class N64DedicatedNetplayTransport {
     webTransportClosed(session, details) {
         if (this.session !== session)
             return;
+        if (this.readyState === 0) {
+            this.fallbackToWebSocket();
+            return;
+        }
         this.emitClose({
             type: 'close',
             code: details && details.closeCode || 0,
