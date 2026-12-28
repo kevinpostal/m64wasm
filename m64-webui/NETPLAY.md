@@ -275,6 +275,14 @@ sent as the new authoritative state to the entire room. Before a ROM is loaded,
 the manager shows snapshots from every game and can launch a cached ROM
 directly into the selected snapshot.
 
+To move a save between devices, choose **Download** beside a named state.
+Start the same ROM on the other device, open the save-state manager, and
+choose **Upload state**. Select the downloaded `.n64wasm` file or a matching
+m64wasm `savestate.gz`. An optional state name overrides the filename.
+The browser checks the file and saves a new local copy. Choose **Load** when
+ready to restore it. The import itself sends nothing to a server or other
+players. Only import files you trust.
+
 A custom ROM chosen with Browse or drag-and-drop is automatically uploaded to
 a relay that has enabled its cache. The upload is content-addressed and the
 relay independently verifies the SHA-256 digest. The room host can use

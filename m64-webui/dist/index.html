@@ -224,13 +224,29 @@
         }
 
         .save-state-row {
+            flex-wrap: wrap;
             padding: 7px 0;
             border-top: 1px solid rgba(255, 255, 255, .1);
         }
 
         .save-state-row-info {
             min-width: 0;
-            flex: 1;
+            flex: 1 1 140px;
+        }
+
+        .save-state-actions {
+            display: flex;
+            gap: 6px;
+        }
+
+        #saveStateStatus {
+            margin-top: 4px;
+            overflow-wrap: anywhere;
+            color: #c3c8d5;
+        }
+
+        #saveStateStatus[data-error] {
+            color: #ffb4bf;
         }
 
         .save-state-row-info strong,
@@ -1250,6 +1266,11 @@
                 <button class="btn btn-primary" onclick="myApp.saveManagedState()">Save</button>
             </div>
         </div>
+        <div class="mb-2">
+            <button type="button" id="saveStateUpload" class="btn btn-sm btn-outline-light">Upload state</button>
+            <input type="file" id="saveStateFile" accept=".n64wasm,.gz" hidden>
+            <div id="saveStateStatus" class="small" role="status"></div>
+        </div>
         <div id="saveStateList" class="save-state-list"></div>
     </dialog>
 
@@ -2066,6 +2087,7 @@
         </div>
     </div>
 
+    <script src="save-state-file.js?v=1"></script>
     <script src="settings.js?v=11"></script>
     <script src="romlist.js?v=2"></script>
     <script src="netplay-dedicated.js?v=6"></script>
