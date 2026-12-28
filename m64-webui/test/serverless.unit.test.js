@@ -256,6 +256,114 @@ test('a lobby can move a guest to an empty slot but cannot orphan player one', t
     assert.deepEqual(messages.at(-1).player_slots, [1]);
 });
 
+function runningWithGuests(t) {
+    const direct = open(t, 'host', { maxPlayers: 3 });
+    direct.send(create);
+    for (const peerId of ['guest', 'other']) {
+        direct.room.onPeerJoin(peerId);
+        direct.ctl.onMessage({ ...join, player_name: peerId }, { peerId });
+    }
+    direct.sent.length = direct.messages.length = 0;
+    return direct;
+}
+
+for (const leaving of ['guest', 'other']) {
+    test(`guest swap loses ${leaving} during pause without moving the survivor`, t => {
+        const { socket, send, room, ctl, messages, sent } = runningWithGuests(t);
+        const survivor = leaving === 'guest' ? 'other' : 'guest';
+        const slot = survivor === 'guest' ? 2 : 3;
+        if (leaving === 'guest') {
+            const receive = socket.onmessage;
+            socket.onmessage = event => {
+                receive(event);
+                if (messages.at(-1).type === 'pause') room.onPeerLeave(leaving);
+            };
+        } else {
+            const transmit = ctl.send;
+            ctl.send = (data, options) => {
+                transmit(data, options);
+                if (data.type === 'pause' && options.target === 'guest') room.onPeerLeave(leaving);
+            };
+        }
+        send({ type: 'player_move', player: 2, target: 3 });
+        assert.equal(messages.some(m => m.type === 'player_assignment'), false);
+        assert.equal(sent.some(p => p.data.type === 'player_assignment'), false);
+        assert.equal(messages.at(-1).type, 'room_started');
+        assert.deepEqual(messages.at(-1).player_slots, [1, slot]);
+        assert.deepEqual(messages.at(-1).player_list[1], { player: slot, name: survivor });
+        assert.equal(sent.at(-1).target, survivor);
+        assert.deepEqual(sent.at(-1).data, messages.at(-1));
+        ctl.onMessage({ type: 'input', frame: 7, player: slot }, { peerId: survivor });
+        assert.deepEqual(messages.at(-1), { type: 'input', frame: 7, player: slot });
+    });
+}
+
+test('a replacement cannot inherit a pending host transfer and can swap as a guest', t => {
+    const { socket, room, ctl, send, sent, messages } = runningWithGuests(t);
+    const receive = socket.onmessage;
+    socket.onmessage = event => {
+        receive(event);
+        if (messages.at(-1).type !== 'pause') return;
+        socket.onmessage = receive;
+        room.onPeerLeave('guest');
+        room.onPeerJoin('new');
+        ctl.onMessage({ ...join, player_name: 'New' }, { peerId: 'new' });
+    };
+    send({ type: 'player_move', player: 2, target: 1 });
+    assert.equal(sent.some(p => p.data.type === 'host_handoff_notice'), false);
+    assert.equal(socket.role, 'host');
+    assert.equal(messages.at(-1).type, 'room_started');
+    assert.deepEqual(messages.at(-1).player_list[1], { player: 2, name: 'New' });
+
+    send({ type: 'player_move', player: 2, target: 3 });
+    assert.deepEqual(sent.filter(p => p.data.type === 'player_assignment')
+        .map(p => [p.target, p.data.player]), [['other', 2], ['new', 3]]);
+    assert.deepEqual(messages.at(-1).player_list.slice(1), [
+        { player: 2, name: 'other' }, { player: 3, name: 'New' }
+    ]);
+    ctl.onMessage({ type: 'input', frame: 8 }, { peerId: 'new' });
+    assert.deepEqual(messages.at(-1), { type: 'input', frame: 8, player: 3 });
+});
+
+test('a move to an empty slot is canceled if the room shrinks during pause', t => {
+    const { socket, room, send, ctl, sent, messages } = open(t, 'host', { maxPlayers: 3 });
+    send(create);
+    room.onPeerJoin('guest');
+    ctl.onMessage(join, guest);
+    const receive = socket.onmessage;
+    socket.onmessage = event => {
+        receive(event);
+        if (messages.at(-1).type !== 'pause') return;
+        socket.onmessage = receive;
+        send({ type: 'room_settings', room_name: 'Duo', max_players: 2 });
+    };
+    send({ type: 'player_move', player: 2, target: 3 });
+    assert.equal(sent.some(p => p.data.type === 'player_assignment'), false);
+    assert.equal(messages.at(-1).type, 'room_started');
+    assert.equal(messages.at(-1).max_players, 2);
+    assert.deepEqual(messages.at(-1).player_slots, [1, 2]);
+
+    send({ type: 'player_move', player: 1, target: 2 });
+    assert.equal(sent.at(-1).data.type, 'host_handoff_notice');
+    assert.deepEqual(sent.at(-1).data.payload.assignments.map(a => [a.peer_id, a.player]),
+        [['self', 2], ['guest', 1]]);
+});
+
+test('closing the direct room mid-broadcast cancels the swap and remaining deliveries', t => {
+    const { socket, send, ctl, sent, messages } = runningWithGuests(t);
+    const transmit = ctl.send;
+    ctl.send = (data, options) => {
+        transmit(data, options);
+        if (data.type === 'pause') socket.close();
+    };
+    send({ type: 'player_move', player: 2, target: 3 });
+    assert.deepEqual(sent.map(p => [p.target, p.data.type]), [['guest', 'pause']]);
+    assert.deepEqual(messages, []);
+    assert.deepEqual(socket.hostSession.summary().player_list.slice(1), [
+        { player: 2, name: 'guest' }, { player: 3, name: 'other' }
+    ]);
+});
+
 test('losing the selected host during pause cancels the transfer without misassigning player one', t => {
     const { socket, room, send, ctl, sent } = open(t, 'host');
     send(create);
