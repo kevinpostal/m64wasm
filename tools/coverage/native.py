@@ -280,12 +280,6 @@ def normalize(root: Path, out: Path, paths: list[str], variant: str) -> dict:
                 continue
             if path not in paths or path in records:
                 raise ValueError(f"Unexpected native file or shared map: {path}")
-            if target == "cxd4" and path == CXD4 + "su.c":
-                records[path] = {"unmeasured": "CXD4 SU dispatch contains branch-bearing macro "
-                                 "expansions outside the file branch table"}
-                continue
-            if any(expansion["branches"] for expansion in file["expansions"]):
-                raise ValueError(f"Unmapped macro decision in {path}")
             source = (root / path).read_bytes()
             bodies = _ast_sites(ast, source, path)
             records[path] = _normalize_file(file, bodies, data, source)
@@ -293,6 +287,16 @@ def normalize(root: Path, out: Path, paths: list[str], variant: str) -> dict:
 
 
 def _normalize_file(file, bodies, data, source):
+    # A condition which is itself a macro can be mapped by LLVM to its
+    # definition. Attribute it to the caller only when the expansion table,
+    # function records and Clang decision span all identify the same site.
+    macro_edges = Counter()
+    for expansion in file["expansions"]:
+        for branch in expansion["branches"]:
+            call = expansion["source_region"]
+            if call[5:] != [0, branch[6], 1] or expansion["filenames"][0] != file["filename"]:
+                raise ValueError("Unmapped nested macro decision")
+            macro_edges[tuple(call), tuple(branch), expansion["filenames"][branch[6]]] += 1
     functions = []
     branches = []
     mapped = Counter()
@@ -313,15 +317,26 @@ def _normalize_file(file, bodies, data, source):
             if (region[5] and function["filenames"][region[5]] == file["filename"]
                     and region[7] == 0 and region[0] == region[2]):
                 expansions[region[0]] += region[4]
-        if Counter(map(_span, function["branches"])) != conditions:
-            raise ValueError(f"Unmapped native condition in {name}")
         for branch in function["branches"]:
-            if branch[6:] != [0, 0, 4]:
+            if branch[7:] != [0, 4]:
                 raise ValueError(f"Unsupported branch mapping in {name}")
-            mapped[tuple(branch)] += 1
+            index = branch[6]
+            if index:
+                call, = [r for r in function["regions"] if r[5:] == [0, index, 1]]
+                definition = function["filenames"][index]
+                macro_edges[tuple(call), tuple(branch), definition] -= 1
+                tag = f"{name}:{definition}:{branch[0]}:{branch[1]}"
+                site = _span(call)
+            else:
+                mapped[tuple(branch)] += 1
+                tag = name
+                site = _span(branch)
+            conditions[site] -= 1
             for edge, hits in zip(("true", "false"), branch[4:6], strict=True):
-                branches.append([*_span(branch), f"{name}:{edge}", hits])
-    if bodies or mapped != Counter(map(tuple, file["branches"])):
+                branches.append([*site, f"{tag}:{edge}", hits])
+        if any(conditions.values()):
+            raise ValueError(f"Unmapped native condition in {name}")
+    if bodies or any(macro_edges.values()) or mapped != Counter(map(tuple, file["branches"])):
         raise ValueError(f"Incomplete LLVM coverage map: {list(bodies)}")
 
     lines = list(_line_points(file["segments"], len(source.splitlines())))

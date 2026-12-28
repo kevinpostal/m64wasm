@@ -7,10 +7,33 @@
 
 m64p_rom_header ROM_HEADER;
 static unsigned illegal_masks;
+static const char *expected_messages[2];
+static unsigned pending;
+
+void test_cxd4_divide(void);
+void test_cxd4_module(void);
+void test_cxd4_multiply(void);
+void test_cxd4_select(void);
+
+void expect_cxd4_message(const char *message)
+{
+    if (message) {
+        assert(pending < 2);
+        expected_messages[pending++] = message;
+    } else {
+        assert(pending == 0);
+    }
+}
 
 void DebugMessage(int level, const char *message, ...)
 {
     assert(level == M64MSG_ERROR);
+    if (pending) {
+        assert(strcmp(message, expected_messages[0]) == 0);
+        expected_messages[0] = expected_messages[1];
+        --pending;
+        return;
+    }
     assert(strcmp(message, "VSAW\nIllegal mask.") == 0);
     ++illegal_masks;
 }
@@ -149,5 +172,11 @@ int main(void)
     absolute_value();
     logical_operations();
     read_accumulator();
+    test_cxd4_divide();
+    test_cxd4_select();
+    test_cxd4_multiply();
+    test_cxd4_module();
+    expect_cxd4_message(NULL);
+    assert(illegal_masks == 2);
     return 0;
 }
