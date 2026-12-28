@@ -211,14 +211,41 @@ static void check_conversions(m64p_handle core)
     assert(!strcmp(ConfigGetParamString(core, "Speed"), "2.750000"));
 }
 
+static void check_foreign_handle(m64p_handle core)
+{
+    unsigned char other = 42;
+    m64p_handle handle = &other;
+    int value = 123;
+    unsigned calls = 0;
+    m64p_type type = M64TYPE_FLOAT;
+
+    assert(ConfigListParameters(handle, &calls, next_parameter) == M64ERR_INPUT_INVALID);
+    assert(calls == 0);
+    assert(ConfigSetParameter(handle, "Count", M64TYPE_INT, &value) == M64ERR_INPUT_INVALID);
+    assert(ConfigGetParameter(handle, "Count", M64TYPE_INT, &value, sizeof(value)) == M64ERR_INPUT_INVALID);
+    assert(ConfigGetParameterType(handle, "Count", &type) == M64ERR_INPUT_INVALID);
+    assert(value == 123 && type == M64TYPE_FLOAT);
+    assert(ConfigGetParameterHelp(handle, "Count") == NULL);
+    assert(ConfigSetDefaultInt(handle, "Count", 1, NULL) == M64ERR_INPUT_INVALID);
+    assert(ConfigSetDefaultFloat(handle, "Speed", 2.5f, NULL) == M64ERR_INPUT_INVALID);
+    assert(ConfigSetDefaultBool(handle, "Enabled", 1, NULL) == M64ERR_INPUT_INVALID);
+    assert(ConfigSetDefaultString(handle, "Profile", "other", NULL) == M64ERR_INPUT_INVALID);
+    EXPECT_ERROR("ConfigSectionHandle invalid", ConfigGetParamInt(handle, "Count") == 0);
+    EXPECT_ERROR("ConfigSectionHandle invalid", ConfigGetParamFloat(handle, "Speed") == 0.0f);
+    EXPECT_ERROR("ConfigSectionHandle invalid", ConfigGetParamBool(handle, "Enabled") == 0);
+    EXPECT_ERROR("ConfigSectionHandle invalid", ConfigGetParamString(handle, "Profile")[0] == '\0');
+    assert(other == 42 && !ConfigHasUnsavedChanges(NULL));
+    check_values(core);
+}
+
 static void check_rejections(m64p_handle core)
 {
     int i = 99;
     float f = 99.0f;
     char text[] = "guard";
     m64p_type type = M64TYPE_BOOL;
-    const m64p_type invalid[] = {(m64p_type)0, (m64p_type)5};
-    for (unsigned n = 0; n < 2; ++n) {
+    const m64p_type invalid[] = {(m64p_type)-1, (m64p_type)0, (m64p_type)5};
+    for (unsigned n = 0; n < sizeof(invalid) / sizeof(invalid[0]); ++n) {
         assert(ConfigSetParameter(core, "Profile", invalid[n], &i) == M64ERR_INPUT_ASSERT);
         assert(ConfigSetParameter(core, "Missing", invalid[n], &i) == M64ERR_INPUT_ASSERT);
         assert(ConfigGetParameter(core, "Count", invalid[n], &i, sizeof(i)) == M64ERR_INPUT_ASSERT);
@@ -496,6 +523,7 @@ int main(void)
     assert(ConfigSaveFile() == M64ERR_SUCCESS && !ConfigHasUnsavedChanges(NULL));
     check_conversions(core);
     check_rejections(core);
+    check_foreign_handle(core);
     check_snapshot(core);
     check_allocation_failures(open_section("Core"));
     check_frontend_options(video);
