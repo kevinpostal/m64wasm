@@ -24,11 +24,28 @@ unsigned angrylion_get_vi(void)
 /* Fail a single allocation. Match strings by content, not by allocation order. */
 static int fail_malloc;
 static const char *fail_copy;
+static size_t live_allocations;
+
+static void *allocated(void *memory)
+{
+    if (memory)
+        ++live_allocations;
+    return memory;
+}
+
+void config_free(void *memory)
+{
+    if (memory) {
+        assert(live_allocations > 0);
+        --live_allocations;
+    }
+    free(memory);
+}
 
 void *config_malloc(size_t size)
 {
     if (!fail_malloc)
-        return malloc(size);
+        return allocated(malloc(size));
     fail_malloc = 0;
     errno = ENOMEM;
     return NULL;
@@ -37,7 +54,7 @@ void *config_malloc(size_t size)
 char *config_strdup(const char *text)
 {
     if (!fail_copy || strcmp(text, fail_copy) != 0)
-        return strdup(text);
+        return allocated(strdup(text));
     fail_copy = NULL;
     errno = ENOMEM;
     return NULL;
@@ -282,6 +299,10 @@ static void check_snapshot(m64p_handle core)
     assert(!ConfigHasUnsavedChanges(NULL));
     assert(ConfigSetParameter(core, "Profile", M64TYPE_STRING, "new") == M64ERR_SUCCESS);
     assert(ConfigHasUnsavedChanges("Core"));
+    /* Saving another section must not commit or discard Core's pending edits. */
+    assert(ConfigSaveSection("Video") == M64ERR_SUCCESS);
+    assert(!ConfigHasUnsavedChanges("Video") && ConfigHasUnsavedChanges("Core"));
+    assert(!strcmp(ConfigGetParamString(core, "Profile"), "new"));
     assert(ConfigRevertChanges("cOre") == M64ERR_SUCCESS);
     core = open_section("Core");
     check_values(core);
@@ -346,6 +367,13 @@ static void check_allocation_failures(m64p_handle core)
     assert(ConfigRevertChanges("Core") == M64ERR_NO_MEMORY && !fail_malloc);
     fail_copy = "Speed";
     assert(ConfigRevertChanges("Core") == M64ERR_NO_MEMORY && !fail_copy);
+    /* If copying the saved string fails, the partially restored section
+     * must release all its storage and leave the active edits intact. */
+    size_t before_revert = live_allocations;
+    fail_copy = "12.5";
+    assert(ConfigRevertChanges("Core") == M64ERR_NO_MEMORY && !fail_copy);
+    assert(live_allocations == before_revert);
+    assert(!strcmp(ConfigGetParamString(core, "Profile"), "12.5"));
     assert(ConfigGetParamInt(core, "Count") == 8 && ConfigHasUnsavedChanges("Core"));
     assert(ConfigRevertChanges("Core") == M64ERR_SUCCESS);
     core = open_section("Core");
@@ -361,6 +389,23 @@ static void check_allocation_failures(m64p_handle core)
     core = open_section("Core");
     check_values(core);
 
+    /* A save between a failed string write and its retry must not mark the
+     * retried value clean. Any diagnostic about the incomplete snapshot
+     * should identify the affected option. */
+    fail_copy = "replacement";
+    assert(ConfigSetParameter(core, "Profile", M64TYPE_STRING, "replacement") == M64ERR_NO_MEMORY);
+    assert(!fail_copy);
+    expected_error = "Profile";
+    (void)ConfigSaveFile();
+    assert(ConfigSetParameter(core, "Profile", M64TYPE_STRING, "replacement") == M64ERR_SUCCESS);
+    assert(ConfigHasUnsavedChanges("Core"));
+    expected_error = NULL;
+    assert(ConfigSaveFile() == M64ERR_SUCCESS && !ConfigHasUnsavedChanges(NULL));
+    assert(ConfigSetParameter(core, "Profile", M64TYPE_STRING, "edited") == M64ERR_SUCCESS);
+    assert(ConfigRevertChanges("Core") == M64ERR_SUCCESS);
+    core = open_section("Core");
+    assert(!strcmp(ConfigGetParamString(core, "Profile"), "replacement"));
+
     /* SaveFile does not propagate copy errors. Check the actual dirty state
      * and the ability to retry rather than treating its return as evidence. */
     assert(ConfigSetParameter(core, "Count", M64TYPE_INT, &(int){8}) == M64ERR_SUCCESS);
@@ -369,6 +414,7 @@ static void check_allocation_failures(m64p_handle core)
     assert(!fail_copy && ConfigHasUnsavedChanges("Core"));
     assert(ConfigGetParamInt(core, "Count") == 8);
     assert(ConfigSetParameter(core, "Count", M64TYPE_INT, &(int){-7}) == M64ERR_SUCCESS);
+    assert(ConfigSetParameter(core, "Profile", M64TYPE_STRING, "12.5") == M64ERR_SUCCESS);
     assert(ConfigSaveFile() == M64ERR_SUCCESS && !ConfigHasUnsavedChanges(NULL));
     check_values(core);
 }
@@ -445,6 +491,7 @@ int main(void)
     assert(ConfigHasUnsavedChanges("Video") && !ConfigHasUnsavedChanges("Core"));
     assert(ConfigSaveFile() == M64ERR_SUCCESS && !ConfigHasUnsavedChanges(NULL));
     assert(ConfigShutdown() == M64ERR_SUCCESS);
+    assert(live_allocations == 0);
     check_uninitialized();
     assert(ConfigInit("config", "data") == M64ERR_SUCCESS);
     check_sections((const char *[]){NULL});

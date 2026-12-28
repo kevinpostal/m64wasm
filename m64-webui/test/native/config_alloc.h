@@ -11,6 +11,8 @@ unsigned long long (*const swap64)(unsigned long long) = m64p_swap64;
 
 void *config_malloc(size_t size);
 char *config_strdup(const char *text);
+void config_free(void *memory);
 
 #define malloc config_malloc
 #define strdup config_strdup
+#define free config_free

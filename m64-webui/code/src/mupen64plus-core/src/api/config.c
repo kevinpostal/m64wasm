@@ -320,6 +320,7 @@ static config_section * section_deepcopy(config_section *orig_section)
                     new_var->val.string = strdup(orig_var->val.string);
                     if (new_var->val.string == NULL)
                     {
+                        delete_var(new_var);
                         delete_section(new_section);
                         return NULL;
                     }
