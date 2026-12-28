@@ -1969,28 +1969,96 @@ async fn run_webtransport(
     Ok(())
 }
 
+// The HTTP/3 request is consumed by exactly one response. An accepted
+// connection can still lose the last relay slot while the handshake awaits.
+trait SessionOffer {
+    type Connection;
+
+    fn path(&self) -> &str;
+    fn ip(&self) -> IpAddr;
+    async fn not_found(self);
+    async fn too_many_requests(self);
+    async fn accept(self) -> Result<Self::Connection, String>;
+    fn close(connection: &Self::Connection, code: u32, reason: &[u8]);
+}
+
+impl SessionOffer for wtransport::endpoint::SessionRequest {
+    type Connection = wtransport::Connection;
+
+    fn path(&self) -> &str {
+        self.path()
+    }
+
+    fn ip(&self) -> IpAddr {
+        self.remote_address().ip()
+    }
+
+    async fn not_found(self) {
+        self.not_found().await
+    }
+
+    async fn too_many_requests(self) {
+        self.too_many_requests().await
+    }
+
+    async fn accept(self) -> Result<Self::Connection, String> {
+        self.accept().await.map_err(|error| error.to_string())
+    }
+
+    fn close(connection: &Self::Connection, code: u32, reason: &[u8]) {
+        connection.close(VarInt::from_u32(code), reason);
+    }
+}
+
+struct AdmittedSession<C> {
+    connection: C,
+    connection_id: ConnectionId,
+    receiver: mpsc::Receiver<Outbound>,
+    ip: IpAddr,
+}
+
+async fn admit_session<R: SessionOffer>(
+    app: &AppState,
+    request: R,
+) -> Result<Option<AdmittedSession<R::Connection>>, String> {
+    if !accepts_session_path(app.config(), request.path()) {
+        request.not_found().await;
+        return Ok(None);
+    }
+    let ip = request.ip();
+    if !app.registration_available(ip) {
+        request.too_many_requests().await;
+        return Ok(None);
+    }
+    let connection = request.accept().await?;
+    let (sender, receiver) = mpsc::channel(app.config().client_queue_capacity);
+    match app.register(ip, sender) {
+        Ok(connection_id) => Ok(Some(AdmittedSession {
+            connection,
+            connection_id,
+            receiver,
+            ip,
+        })),
+        Err(message) => {
+            R::close(&connection, 2, message.as_bytes());
+            Ok(None)
+        }
+    }
+}
+
 async fn handle_webtransport_session(
     incoming: wtransport::endpoint::IncomingSession,
     app: AppState,
 ) -> Result<(), String> {
     let request = incoming.await.map_err(|error| error.to_string())?;
-    if !accepts_session_path(app.config(), request.path()) {
-        request.not_found().await;
+    let Some(AdmittedSession {
+        connection,
+        connection_id,
+        mut receiver,
+        ip,
+    }) = admit_session(&app, request).await?
+    else {
         return Ok(());
-    }
-    let ip = request.remote_address().ip();
-    if !app.registration_available(ip) {
-        request.too_many_requests().await;
-        return Ok(());
-    }
-    let connection = request.accept().await.map_err(|error| error.to_string())?;
-    let (sender, mut receiver) = mpsc::channel(app.config().client_queue_capacity);
-    let connection_id = match app.register(ip, sender) {
-        Ok(connection_id) => connection_id,
-        Err(message) => {
-            connection.close(VarInt::from_u32(2), message.as_bytes());
-            return Ok(());
-        }
     };
     let (mut webtransport_sender, mut webtransport_receiver) = accept_frames(
         &app,
