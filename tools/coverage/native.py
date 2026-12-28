@@ -302,6 +302,8 @@ HEADER_TARGETS = {
     "m64-webui/code/src/libretro-common/include/filters.h": "sinc_resampler",
     "m64-webui/code/src/libretro-common/include/retro_math.h": "sinc_resampler",
     "m64-webui/code/src/libretro-common/include/retro_timers.h": "features_cpu",
+    "m64-webui/code/src/mupen64plus-rsp-hle/src/memory.h": "hle_memory",
+    "m64-webui/code/src/mupen64plus-rsp-hle/src/arithmetics.h": "jpeg",
     "m64-webui/code/src/Graphics/3dmath.h": "3dmaths",
     "m64-webui/code/src/libretro-common/include/retro_miscellaneous.h": "3dmaths",
     "m64-webui/code/src/mupen64plus-core/src/main/util.h": "config",
@@ -447,16 +449,6 @@ def _normalize_file(file, bodies, data, source):
                 or body[4] != function["count"] or body[5:] != [0, 0, 0]):
             raise ValueError(f"Unmapped native body: {name}")
         functions.append([*expected, name, function["count"]])
-        for region in function["regions"]:
-            # An expansion may refer back to a macro defined in the same
-            # source. It appears in file segments, but not function totals.
-            # A multi-line macro definition contributes every spanned line:
-            # LLVM's summary excludes the whole definition span, while the
-            # segment-less continuation lines inside function bodies stay.
-            if (region[5] and function["filenames"][region[5]] == file["filename"]
-                    and region[7] == 0):
-                for line in range(region[0], region[2] + 1):
-                    expansions[line] += region[4]
         for branch in function["branches"]:
             if branch[7:] != [0, 4]:
                 raise ValueError(f"Unsupported branch mapping in {name}")
@@ -478,6 +470,18 @@ def _normalize_file(file, bodies, data, source):
             raise ValueError(f"Unmapped native condition in {name}")
     if bodies or any(macro_edges.values()) or mapped != Counter(map(tuple, file["branches"])):
         raise ValueError(f"Incomplete LLVM coverage map: {list(bodies)}")
+    # An expansion may refer back to a macro defined in this source even
+    # when the using functions live in another file of the TU (a header
+    # macro instantiated by .c functions). It appears in file segments,
+    # but not function totals. A multi-line macro definition contributes
+    # every spanned line: LLVM's summary excludes the whole definition
+    # span, while segment-less continuation lines inside bodies stay.
+    for function in data["functions"]:
+        for region in function["regions"]:
+            if (region[5] and function["filenames"][region[5]] == file["filename"]
+                    and region[7] == 0):
+                for line in range(region[0], region[2] + 1):
+                    expansions[line] += region[4]
 
     # Segment-less directive lines carry only a wrapped count from the
     # neighbouring region boundary; segmented lines (including macro

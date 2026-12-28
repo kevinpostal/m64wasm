@@ -301,6 +301,10 @@ static void test_hle_macros_and_masking(void)
 
 int main(void)
 {
+    extern unsigned int (*const hle_align)(unsigned int, unsigned);
+    assert(hle_align(0, 4) == 0 && hle_align(1, 4) == 4);
+    assert(hle_align(4, 4) == 4 && hle_align(5, 4) == 8);
+    assert(hle_align(5, 16) == 16 && hle_align(0xfff, 16) == 0x1000);
     test_align_and_task_constants();
     test_load_u8();
     test_load_u16();

@@ -335,3 +335,37 @@ int main(void) { return first(3) != 262 || second(4) != 516 || second(4) != 516;
             fresh = native._ast_sites(ast, code.read_bytes(), code.name)
             with self.assertRaisesRegex(ValueError, 'Inconsistent macro expansion counts'):
                 native._normalize_file(broken, fresh, report, code.read_bytes())
+
+    def test_header_macro_instantiated_by_other_file(self):
+        # The macro definition lives in a header whose only function is an
+        # inline helper; the macro is instantiated by .c functions in the
+        # TU. LLVM's header summary counts only the helper body lines.
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            header = root / 'mem.h'
+            header.write_text('''static int align2(int x) {
+    return (x + 1) & ~1;
+}
+#define GET8(p) ((unsigned char *)(p))[0]
+''')
+            code = root / 'control.c'
+            code.write_text('''#include "mem.h"
+int first(unsigned char *p) { return GET8(p) + align2(3); }
+int second(unsigned char *p) { return GET8(p); }
+int main(void) { unsigned char b = 5; return first(&b) != 9 || second(&b) != 5; }
+''')
+            binary, profile, merged = root / 'unit', root / 'raw.profraw', root / 'merged.profdata'
+            subprocess.run([native._tool('clang'), '-O0', '-g', '-fcoverage-mapping',
+                            '-fprofile-instr-generate', code, '-o', binary], check=True)
+            subprocess.run([binary], env=dict(os.environ, LLVM_PROFILE_FILE=str(profile)), check=True)
+            subprocess.run([native._tool('llvm-profdata'), 'merge', '-sparse', profile, '-o', merged], check=True)
+            report = json.loads(subprocess.check_output(
+                [native._tool('llvm-cov'), 'export', binary, f'-instr-profile={merged}']))['data'][0]
+            file = {Path(f['filename']).name: f for f in report['files']}[header.name]
+            self.assertEqual(file['summary']['lines']['count'], 3)
+            ast = json.loads(subprocess.check_output(
+                [native._tool('clang'), '-fsyntax-only', '-Xclang', '-ast-dump=json', code]))
+            bodies = native._ast_sites(ast, header.read_bytes(), header.name)
+            points = native._normalize_file(file, bodies, report, header.read_bytes())
+            self.assertEqual({p[0]: p[-1] for p in points['lines']},
+                             {1: 1, 2: 1, 3: 1, 4: 2})

@@ -508,6 +508,11 @@ static void test_ob_zero_macroblocks(void)
 
 int main(void)
 {
+    extern int16_t (*const hle_clamp_s16)(int_fast32_t);
+    extern int32_t (*const hle_vmulf)(int16_t, int16_t);
+    assert(hle_clamp_s16(70000) == 32767 && hle_clamp_s16(-70000) == -32768 && hle_clamp_s16(5) == 5);
+    assert(hle_vmulf(16384, 16384) == 8192 && hle_vmulf(0, 12345) == 0);
+    assert(hle_vmulf(-16384, 16384) == -8192 && hle_vmulf(32767, 32767) == 32766);
     test_std_yielding_rejected();
     test_std_invalid_mode_rejected();
     test_std_zero_macroblocks();
