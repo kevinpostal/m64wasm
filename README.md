@@ -38,11 +38,26 @@ The web UI defaults to `netplay.omegaware.ca`. To test against your own daemon, 
 
 ## Run tests
 
+Use Node 24 and Rust for the regression suites, including the loopback tests:
+
 ```sh
+npm ci --prefix tools/coverage
 npm --prefix m64-webui/server/netplay install --no-package-lock
-node --test m64-webui/test/*.test.js m64-webui/server/netplay/netplay-relay.test.js
+node --test m64-webui/test/*.test.js m64-webui/server/netplay/netplay-relay.test.js m64-webui/server/netplay/netplay-relay.unit.test.js
 cargo test --locked --manifest-path m64-netplayd/Cargo.toml
 ```
+
+Unit coverage is separate. With Python 3.12, Clang/LLVM 18, CMake and Ninja, run the web and native collectors from the repository root:
+
+```sh
+export COVERAGE_DIR="$(mktemp -d)"
+python3 -m unittest discover -s tools/coverage -p 'test_*.py'
+python3 tools/coverage/run.py inventory
+python3 tools/coverage/run.py collect web
+python3 tools/coverage/run.py collect native
+```
+
+The [coverage workflow](.github/workflows/unit-coverage.yml) also collects PHP, Rust, ISA, shader and script evidence. Run `python3 tools/coverage/run.py check` with all seven reports from the same revision in `$COVERAGE_DIR`. See `summary.md` for misses and unmeasured builds. Exit 1 means coverage is incomplete; exit 2 means evidence is missing or invalid. The gate remains red while any production variant lacks verified coverage.
 
 ## Credits
 

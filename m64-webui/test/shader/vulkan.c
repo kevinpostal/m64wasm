@@ -1,0 +1,185 @@
+#include "vk_fixture.h"
+
+static VkPhysicalDevice gpu;
+static VkQueue queue;
+static VkDescriptorSet sets[2];
+VkDevice device;
+VkCommandBuffer cmd;
+VkPipelineLayout layout;
+
+uint32_t memory_type(VkMemoryRequirements req, VkMemoryPropertyFlags flags)
+{
+    VkPhysicalDeviceMemoryProperties props;
+    vkGetPhysicalDeviceMemoryProperties(gpu, &props);
+    for (unsigned i = 0; i < props.memoryTypeCount; i++)
+        if ((req.memoryTypeBits & (1u << i)) && (props.memoryTypes[i].propertyFlags & flags) == flags)
+            return i;
+    fprintf(stderr, "No suitable memory type\n");
+    exit(1);
+}
+
+struct Buffer buffer(size_t size)
+{
+    struct Buffer b = {.size = size};
+    VkBufferCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    };
+    VK(vkCreateBuffer(device, &info, NULL, &b.handle));
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(device, b.handle, &req);
+    VkMemoryAllocateInfo alloc = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size,
+        .memoryTypeIndex = memory_type(req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+    };
+    VK(vkAllocateMemory(device, &alloc, NULL, &b.memory));
+    VK(vkBindBufferMemory(device, b.handle, b.memory, 0));
+    void *mapped;
+    VK(vkMapMemory(device, b.memory, 0, size, 0, &mapped));
+    b.words = memset(mapped, 0, size);
+    return b;
+}
+
+void release(struct Buffer b)
+{
+    vkUnmapMemory(device, b.memory);
+    vkDestroyBuffer(device, b.handle, NULL);
+    vkFreeMemory(device, b.memory, NULL);
+}
+
+VkShaderModule module(const char *path)
+{
+    VkShaderModuleCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    info.pCode = load(path, &info.codeSize);
+    VkShaderModule shader;
+    VK(vkCreateShaderModule(device, &info, NULL, &shader));
+    free((void *)info.pCode);
+    return shader;
+}
+
+void bind_buffer(unsigned set, unsigned index, struct Buffer buf)
+{
+    VkDescriptorBufferInfo desc = {.buffer = buf.handle, .range = buf.size};
+    VkWriteDescriptorSet write = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[set], .dstBinding = index,
+        .descriptorCount = 1, .pBufferInfo = &desc,
+        .descriptorType = set ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+    };
+    vkUpdateDescriptorSets(device, 1, &write, 0, NULL);
+}
+
+void bind_image(VkImageView view, VkSampler sampler)
+{
+    VkDescriptorImageInfo desc = {sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet write = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[0], .descriptorCount = 1,
+        .descriptorType = sampler ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+        .pImageInfo = &desc,
+    };
+    vkUpdateDescriptorSets(device, 1, &write, 0, NULL);
+}
+
+void bind_sets(VkPipelineBindPoint point)
+{
+    vkCmdBindDescriptorSets(cmd, point, layout, 0, point == VK_PIPELINE_BIND_POINT_GRAPHICS ? 1 : 2, sets, 0, NULL);
+}
+
+void submit(void)
+{
+    VkMemoryBarrier barrier = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+    };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                         1, &barrier, 0, NULL, 0, NULL);
+    VK(vkEndCommandBuffer(cmd));
+    VkSubmitInfo work = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
+    VK(vkQueueSubmit(queue, 1, &work, VK_NULL_HANDLE));
+    VK(vkQueueWaitIdle(queue));
+}
+
+int main(int argc, char **argv)
+{
+    CHECK(argc == 4 || argc == 5);
+    int draw = argc == 5, probed = !strcmp(argv[2], "probed");
+    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
+    VkInstanceCreateInfo instance_info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+    VkInstance instance;
+    VK(vkCreateInstance(&instance_info, NULL, &instance));
+    uint32_t count = 1;
+    VK(vkEnumeratePhysicalDevices(instance, &count, &gpu));
+    CHECK(count == 1);
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(gpu, &props);
+    CHECK(props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU && strstr(props.deviceName, "llvmpipe"));
+    VkQueueFamilyProperties family;
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, &family);
+    CHECK(count && (family.queueFlags & VK_QUEUE_GRAPHICS_BIT) && (family.queueFlags & VK_QUEUE_COMPUTE_BIT));
+    float priority = 1;
+    VkDeviceQueueCreateInfo qinfo = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &priority,
+    };
+    VkPhysicalDeviceFeatures features = {.vertexPipelineStoresAndAtomics = draw, .fragmentStoresAndAtomics = draw};
+    VkPhysicalDeviceDynamicRenderingFeatures dynamic = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES, .dynamicRendering = draw,
+    };
+    VkDeviceCreateInfo dinfo = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qinfo,
+        .pEnabledFeatures = &features, .pNext = &dynamic,
+    };
+    VK(vkCreateDevice(gpu, &dinfo, NULL, &device));
+    vkGetDeviceQueue(device, 0, 0, &queue);
+
+    VkDescriptorType first = draw ? (!strcmp(argv[1], "blend") ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE :
+                              VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    VkDescriptorPoolSize sizes[] = {{first, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}};
+    VkDescriptorPoolCreateInfo pool_info = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 2, .poolSizeCount = 3, .pPoolSizes = sizes,
+    };
+    VkDescriptorPool pool;
+    VK(vkCreateDescriptorPool(device, &pool_info, NULL, &pool));
+    VkDescriptorSetLayoutBinding bindings[6];
+    for (unsigned i = 0; i < 6; i++) {
+        VkDescriptorType type = i == 5 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : i ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : first;
+        bindings[i] = (VkDescriptorSetLayoutBinding){i % 5, type, 1, VK_SHADER_STAGE_ALL, NULL};
+    }
+    VkDescriptorSetLayout layouts[2];
+    for (int i = 0; i < 2; i++) {
+        VkDescriptorSetLayoutCreateInfo info = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = i ? 1 : 5, .pBindings = bindings + i * 5,
+        };
+        VK(vkCreateDescriptorSetLayout(device, &info, NULL, &layouts[i]));
+    }
+    VkDescriptorSetAllocateInfo allocate = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = pool,
+        .descriptorSetCount = 2, .pSetLayouts = layouts,
+    };
+    VK(vkAllocateDescriptorSets(device, &allocate, sets));
+    VkPushConstantRange push = {VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(float)};
+    VkPipelineLayoutCreateInfo pipeline_info = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 2, .pSetLayouts = layouts,
+        .pushConstantRangeCount = draw, .pPushConstantRanges = &push,
+    };
+    VK(vkCreatePipelineLayout(device, &pipeline_info, NULL, &layout));
+    VkCommandPool commands;
+    VkCommandPoolCreateInfo cinfo = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    VK(vkCreateCommandPool(device, &cinfo, NULL, &commands));
+    VkCommandBufferAllocateInfo cmd_info = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = commands, .commandBufferCount = 1,
+    };
+    VK(vkAllocateCommandBuffers(device, &cmd_info, &cmd));
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VK(vkBeginCommandBuffer(cmd, &begin));
+    if (draw) graphics(argv[1], argv[3], argv[4], probed);
+    else compute(argv[1], argv[3], probed);
+    vkDestroyCommandPool(device, commands, NULL);
+    vkDestroyPipelineLayout(device, layout, NULL);
+    vkDestroyDescriptorPool(device, pool, NULL);
+    for (int i = 0; i < 2; i++) vkDestroyDescriptorSetLayout(device, layouts[i], NULL);
+    vkDestroyDevice(device, NULL);
+    vkDestroyInstance(instance, NULL);
+    CHECK(fflush(stdout) == 0);
+}

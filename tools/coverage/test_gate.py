@@ -28,7 +28,7 @@ class Gate(unittest.TestCase):
                                       [3, 2, 3, 11, 'return2', 1]],
                        'branches': [[2, 6, 2, 7, edge, 1] for edge in ('true', 'false')], 'na': {}}
         self.raw = {'main.js': self.points}
-        self.enterContext(patch.dict(ADAPTERS, {'web': 'istanbul'}, clear=True))
+        self.enterContext(patch.dict(ADAPTERS, {'web': ('istanbul',)}, clear=True))
         self.enterContext(patch.dict(sys.modules, web=FixtureReader))
         revision = {'revision': 'a' * 40, 'inventory': 'b' * 64}
         for module in ('gate', 'evidence'):
@@ -108,10 +108,25 @@ class Gate(unittest.TestCase):
         self.prepare()
         self.assertEqual(self.evaluate(0)['measured'][0]['counts']['lines'], {'covered': 0, 'total': 0})
 
+    def test_incomplete_raw_branch_mapping(self):
+        self.raw['main.js'] = {'unmeasured': 'compiler omitted switch arms'}
+        self.prepare()
+        self.assertEqual(self.evaluate(1)['unmeasured'][0]['reason'], 'compiler omitted switch arms')
+
     def test_unmapped_variant(self):
         self.entries['main.js']['lanes']['web'].append('different-build')
         self.prepare()
         self.assertEqual(self.evaluate(1)['unmeasured'][0]['variant'], 'different-build')
+
+    def test_malformed_inventory_preserves_diagnostics(self):
+        self.prepare()
+        self.entries.update({'stale': None, 'bad': {'lanes': {'web': None}}})
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = check(self.root, self.out, self.entries, ['bad: invalid web variants'])
+        self.assertEqual(code, 2)
+        result = json.loads((self.out / 'summary.json').read_bytes())
+        self.assertEqual(result['errors'], ['bad: invalid web variants'])
+        self.assertEqual([row['path'] for row in result['measured']], ['main.js'])
 
     def test_malformed(self):
         self.prepare()

@@ -52,8 +52,13 @@ def check(root, directory, entries, errors):
         errors.append(f'Cannot identify source revision: {exc}')
         revision = {'revision': 'unknown'}
     reports = {}
-    if errors and any(not isinstance(row.get('lanes'), dict) for row in entries.values()):
-        entries = {}
+    if errors:
+        # An invalid inventory may contain arbitrary JSON, including stale rows
+        # never visited by inventory(). Only enumerate well-formed obligations.
+        entries = {path: row for path, row in entries.items()
+                   if isinstance(row, dict) and isinstance(row.get('lanes'), dict)
+                   and all(isinstance(v, list) and all(isinstance(s, str) for s in v)
+                           for v in row['lanes'].values())}
     for lane in ADAPTERS:
         try:
             reports[lane] = verify(root, directory, entries, lane, revision)
@@ -64,12 +69,16 @@ def check(root, directory, entries, errors):
         for lane, variants in entry['lanes'].items():
             for variant in variants:
                 label = {'path': path, 'lane': lane, 'variant': variant}
-                if ADAPTERS.get(lane) != variant:
+                if variant not in ADAPTERS.get(lane, ()):
                     missing.append({**label, 'reason': 'No verified unit mapping for this build'})
                 elif lane not in reports:
                     missing.append({**label, 'reason': 'Missing or invalid lane evidence'})
                 else:
-                    measured.append({**label, **summarize(reports[lane][path]['metrics'])})
+                    metrics = reports[lane][variant][path]['metrics']
+                    if 'unmeasured' in metrics:
+                        missing.append({**label, 'reason': metrics['unmeasured']})
+                    else:
+                        measured.append({**label, **summarize(metrics)})
     misses = sum(len(row['uncovered']) for row in measured)
     if not measured and not missing:
         errors.append('Empty coverage denominator')

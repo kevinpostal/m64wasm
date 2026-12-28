@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from evidence import collect, verify
+from evidence import ADAPTERS, collect, verify
 
 
 class FixtureReader:
@@ -32,6 +32,7 @@ class Collection(unittest.TestCase):
             'lines': [[1, 0, 1, 0, 'line', 1]], 'functions': [[1, 4, 1, 5, 'f', 1]],
             'branches': [], 'na': {'branches': 'Only a return; no conditional expressions'}
         }}))
+        self.enterContext(patch.dict(ADAPTERS, native=('clang18',)))
         self.enterContext(patch.dict(sys.modules, native=FixtureReader))
         self.enterContext(patch('evidence.identity', return_value=self.revision))
         self.collect()
@@ -45,7 +46,7 @@ class Collection(unittest.TestCase):
     def test_no_reuse(self):
         with self.assertRaises(FileExistsError):
             self.collect()
-        self.assertEqual(self.verify()['a.c']['metrics']['functions'][0][-1], 1)
+        self.assertEqual(self.verify()['clang18']['a.c']['metrics']['functions'][0][-1], 1)
 
     def test_rewritten_source(self):
         (self.root / 'a.c').write_text('int f(void) { return 1; }\n')

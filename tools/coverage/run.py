@@ -27,7 +27,7 @@ def main():
     except FAILURES as exc:
         entries, errors = {}, [f'inventory: {exc}']
     if args.command in ('inventory', 'collect') and errors:
-        print(*errors, sep='\\n', file=sys.stderr)
+        print(*errors, sep='\n', file=sys.stderr)
         return 2
     if args.command == 'inventory':
         return 0
