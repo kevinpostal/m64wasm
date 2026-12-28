@@ -247,6 +247,98 @@ void main()''').replace('ivec2 pix =', '''if (gl_FragCoord.x < 0.0)
             with self.assertRaisesRegex(ValueError, 'Unreviewed GLSL include'):
                 shader.ViFilter(copied, True)
 
+    def test_scale_specialization_and_serrate(self):
+        for variant, name, dither_name, partial_name in (
+                ('vulkan-vi', 'scale', 'scale-gammadither', 'scale-partial'),
+                ('vulkan-vi-fetch-bug', 'scale-fetch', 'scale-fetch-gammadither', 'scale-fetch-partial')):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                out = root / 'out'
+                out.mkdir()
+                tests = root / shader.TEST
+                tests.parent.mkdir(parents=True)
+                tests.symlink_to(ROOT / shader.TEST, target_is_directory=True)
+                expected, (vert, frag) = CASES[variant][name]
+                copied = root / frag
+                copied.parent.mkdir(parents=True)
+                headers = [str(Path(frag).with_name(h)) for h in
+                           ('small_types.h', 'vi_status.h', 'vi_debug.h', 'noise.h')]
+                for path in (vert, *headers):
+                    (root / path).write_bytes((ROOT / path).read_bytes())
+                source = (ROOT / frag).read_text()
+                unused_line = source[:source.index('void main()')].count('\n') + 3
+                copied.write_text(source.replace('void main()', '''void unused()
+{
+    uint untouched = 9u;
+}
+void main()''').replace('ivec2 coord =', '''if (gl_FragCoord.x < 0.0)
+        FragColor = vec4(0);
+    ivec2 coord ='''))
+                (root / 'unused.frag').write_text('#version 450\nvoid main()\n{\n}\n')
+                files = [vert, frag, *headers, 'unused.frag']
+                shader.collect(root, out, files, variant)
+                result = shader.normalize(root, out, files, variant)
+                for path in (*headers, 'unused.frag'):
+                    self.assertIn('unmeasured', result[path])
+                report = result[frag]
+                # Six cases, four lanes each: AA lerps only in the AA case,
+                # integer_gamma only in the two gamma-enable cases.
+                self.assertEqual({p[4]: p[5] for p in report['functions']}, {
+                    'vi_lerp': 12, 'integer_gamma': 8, 'unused': 0, 'main': 24})
+                lines = copied.read_text().splitlines()
+                serrate_line = next(i + 1 for i, line in enumerate(lines) if 'registers.serrate_mask' in line)
+                self.assertEqual([p[5] for p in report['branches'] if p[0] == serrate_line], [2, 22])
+                if variant == 'vulkan-vi-fetch-bug':
+                    # y_add=512 in the AA case makes the y=1 lanes take the
+                    # bug arm (2); every other live lane is false (20).
+                    bug_line = next(i + 1 for i, line in enumerate(lines) if 'prev_y &&' in line)
+                    self.assertEqual([p[5] for p in report['branches'] if p[0] == bug_line], [2, 20])
+                guard_line = next(i + 1 for i, line in enumerate(lines) if 'FragColor = vec4(0);' in line)
+                self.assertEqual([p[5] for p in report['statements'] if p[0] in (guard_line, unused_line)], [0, 0])
+                offset = 32 + len(expected) + 12  # digest, attachments, vertex trace
+                # A gamma-dither trace must not satisfy the partial case.
+                image = out / f'{dither_name}.probed.bin'
+                good = image.read_bytes()
+                other = (out / f'{partial_name}.probed.bin').read_bytes()
+                image.write_bytes(good[:offset] + other[offset:])
+                with self.assertRaisesRegex(ValueError, 'wrong VI scale path'):
+                    shader.normalize(root, out, files, variant)
+                image.write_bytes(good)
+                # One stray vi_lerp entry in a plain lane breaks call counts.
+                path = out / f'{name}.probed.bin'
+                raw = bytearray(path.read_bytes())
+                raw[offset] ^= 1
+                path.write_bytes(raw)
+                with self.assertRaisesRegex(ValueError, 'Inconsistent scale call count'):
+                    shader.normalize(root, out, files, variant)
+
+    def test_scale_unmapped_code(self):
+        _, (_, frag) = CASES['vulkan-vi']['scale']
+        src = ROOT / frag
+        with tempfile.TemporaryDirectory() as tmp:
+            copied = Path(tmp) / src.name
+            for h in ('small_types.h', 'vi_status.h', 'vi_debug.h', 'noise.h'):
+                copied.with_name(h).write_bytes(src.with_name(h).read_bytes())
+            text = src.read_text()
+            bug_condition = 'if (coord.y != 0 && base_coord.y == prev_y && base_coord.y != next_y)'
+            for edited, pattern in (
+                    (text.replace('discard;', 'break;'), 'Unmapped expression'),
+                    (text.replace(bug_condition, 'if (x && y)'), 'Unmapped expression'),
+                    (text.replace('texelFetch(uGammaTable, int(color.r)).r,',
+                                  'texelFetch(uGammaTable, int(color.g)).r,'), 'scale gamma row'),
+                    (text.replace('layout(constant_id = 2) const bool FETCH_BUG = false;',
+                                  'layout(constant_id = 2) const bool FETCH_BUG;'), 'Unsupported shader function')):
+                copied.write_text(edited)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    shader.ViScale(copied, True)
+            copied.write_text(text)
+            shader.ViScale(copied, True)
+            shader.ViScale(copied, False)
+            header = copied.with_name('noise.h')
+            header.write_text(header.read_text() + '\nvoid unmeasured() {}\n')
+            with self.assertRaisesRegex(ValueError, 'Unreviewed GLSL include'):
+                shader.ViScale(copied, True)
+
     def test_upscale_trace(self):
         variant = 'vulkan-upscale'
         for phase, helper in (('pre', 'update_rdram'), ('post', 'copy_rdram')):

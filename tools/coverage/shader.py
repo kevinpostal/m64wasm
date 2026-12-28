@@ -46,6 +46,7 @@ VRAM_DECLARATION = re.compile(r'''
 
 FETCH_BUILTINS = BUILTINS | {'min', 'max', 'mix', 'equal', 'clamp', 'uvec3'}
 VI_DEBUG = {'vi_debug.h': '03e9acde344bb660230411f3024bc24894e4645f5902133884a6b43142b6c86b'}
+SCALE_BUILTINS = BUILTINS | {'vec3', 'uvec3', 'min', 'noise_get_full_gamma_dither', 'noise_get_partial_gamma_dither'}
 UPSCALE_BUILTINS = BUILTINS | {'uint8_t', 'uint16_t'}
 UPSCALE_DECLARATION = re.compile(r'''
     \#include\ "(?:small_types|fb_formats)\.h"
@@ -65,6 +66,8 @@ class Shader:
     counted = False
     fetch = False
     upscale = False
+    scale = False
+    fetch_const_seen = False
 
     def __init__(self, source, stage, es, include_dir=None, original=None):
         self.source = self.original = source if original is None else original
@@ -95,6 +98,8 @@ class Shader:
             self.take()
         while (DECLARATION.fullmatch(self.peek()) or (self.vram and VRAM_DECLARATION.fullmatch(self.peek()))
                or (self.counted and self.peek() == '#include "vi_debug.h"')
+               or (self.scale and self.peek() in ('#include "small_types.h"', '#include "vi_status.h"',
+                                                  '#include "vi_debug.h"', '#include "noise.h"'))
                or (self.fetch and self.peek() in ('ivec2 pix;', '#include "small_types.h"', '#include "vi_status.h"'))
                or (self.upscale and UPSCALE_DECLARATION.fullmatch(self.peek()))):
             declaration = self.take()
@@ -135,12 +140,20 @@ class Shader:
                 match = re.fullmatch(r'uvec4 (fetch_color)\(ivec2 \w+\)', self.peek())
             if self.upscale and not match:
                 match = re.fullmatch(r'void ((?:copy|update)_rdram_(?:8|16|32))\(uint index\)', self.peek())
+            if self.scale and not match:
+                match = (re.fullmatch(r'uvec3 (vi_lerp)\(uvec3 a, uvec3 b, uint l\)', self.peek()) or
+                         re.fullmatch(r'uvec3 (integer_gamma)\(uvec3 color\)', self.peek()))
             if self.fetch and not match:
                 match = (re.fullmatch(r'uvec4 (fetch_color_offset)\(ivec2 offset\)', self.peek()) or
                          re.fullmatch(r'void (check_neighbor)\(uvec4 candidate,', self.peek()))
             elif self.counted and not match:
                 match = (re.fullmatch(r'void (swap)\(inout uint a, inout uint b\)', self.peek()) or
                          re.fullmatch(r'uint (median3)\(uint left, uint center, uint right\)', self.peek()))
+            if self.scale and self.peek() == 'layout(constant_id = 2) const bool FETCH_BUG = false;':
+                require(not self.fetch_const_seen, 'Duplicate VI scale FETCH_BUG specialization')
+                self.fetch_const_seen = True
+                self.output.append(self.take())
+                continue
             require(match and match[1] not in self.functions and match[1] not in self.builtins,
                     f'Unsupported shader function: {self.current()}')
             name = match[1]
@@ -478,6 +491,179 @@ class ViFilter(Shader):
         return counted_metrics(self.points, totals)
 
 
+class ViScale(Shader):
+    # vi_scale is a single-output pass. FETCH_BUG is a specialization
+    # constant (id 2), not a preprocessor dual-output guard: the plain
+    # variant blanks its block, the fetch-bug variant keeps the interior
+    # unconditional (the `if` line and braces are blanked), mirroring the
+    # ViFilter guard stripping. VI_STATUS (id 1) varies per dispatch.
+    counted = True
+    scale = True
+    builtins = SCALE_BUILTINS
+
+    def __init__(self, path, dual):
+        self.dual = dual
+        self.kind = 'scale-fetch' if dual else 'scale'
+        self.stride = 96
+        self.headers = VRAM_HEADERS | VI_DEBUG | {
+            'noise.h': '4ac0a8e35a4923e5da9028f6a89f6166e6a3704793419b9b7ca824ad14db1a84'}
+        self.loops = {}
+        self.outcomes = {}
+        source = path.read_bytes()
+        require(b'GENERIC_MESSAGE' not in source, 'Unmapped VI scale debug code')
+        lines = source.splitlines(keepends=True)
+        start = next((i for i, line in enumerate(lines) if line.strip() == b'if (FETCH_BUG)'), None)
+        require(start is not None and lines[start + 1].strip() == b'{', 'Unmapped FETCH_BUG guard in vi_scale')
+        indent = lines[start][:len(lines[start]) - len(lines[start].lstrip())]
+        end = next((i for i in range(start + 2, len(lines))
+                    if lines[i].strip() == b'}' and lines[i].startswith(indent)
+                    and not lines[i].startswith(indent + b' ')), None)
+        require(end is not None, 'Unmapped FETCH_BUG guard in vi_scale')
+        if dual:
+            for i in (start, start + 1, end):
+                lines[i] = b'\n'
+        else:
+            for i in range(start, end + 1):
+                lines[i] = b'\n'
+        super().__init__(b''.join(lines), 'frag', False, path.parent, original=source)
+        require(self.fetch_const_seen and {'vi_lerp', 'integer_gamma', 'main'} <= set(self.functions),
+                'Incomplete VI scale mapping')
+        require(len(self.outcomes.get('if (GAMMA_DITHER)', ())) == 3, 'Incomplete VI scale gamma branches')
+        if dual:
+            require(len(self.outcomes.get('if (coord.y != 0 && base_coord.y == prev_y && base_coord.y != next_y)',
+                                          ())) == 1, 'Incomplete VI scale fetch-bug branch')
+        self.trace = struct.Struct(f'<{self.invocations * self.stride}I')
+
+    def _simple(self, action=None):
+        bit = self.site('statements', 'statement')
+        self.probe(bit)
+        self.output.append(self.take())
+        return bit, action
+
+    def statement(self):
+        text = self.peek()
+        if text == 'discard;':
+            return self._simple('discard')
+        if text.startswith('return (a +'):
+            require(text == 'return (a + (((b - a) * l + 16u) >> 5u)) & 0xffu;', 'Unmapped VI scale lerp return')
+            return self._simple('return')
+        if text == 'res = uvec3(':
+            rows = self.code[self.pos:self.pos + 4]
+            require([row[2] for row in rows] == [
+                'res = uvec3(', 'texelFetch(uGammaTable, int(color.r)).r,',
+                'texelFetch(uGammaTable, int(color.g)).r,',
+                'texelFetch(uGammaTable, int(color.b)).r);'], 'Unmapped VI scale gamma row')
+            bits = []
+            for line, col, row in rows:
+                bit = 1 << len(self.points)
+                require(bit < 1 << self.stride, 'Shader exceeds the trace word')
+                self.points.append(('statements', [line, col, line, col + len(row), 'statement'], bit))
+                bits.append(bit)
+            for bit in bits:
+                self.probe(bit)
+            for _ in rows:
+                self.output.append(self.take())
+            return bits[0], ('multi', tuple(bits[1:]))
+        if text == 'reseed_noise(coord.x, coord.y, registers.frame_count);':
+            return self._simple()
+        callee = re.fullmatch(r'\w+ = (vi_lerp|integer_gamma)\([\w., ]+\);', text)
+        if callee:
+            require(callee[1] in self.functions, 'Forward or recursive VI scale call')
+            return self._simple(callee[1])
+        if text == 'if (coord.y != 0 && base_coord.y == prev_y && base_coord.y != next_y)':
+            # The sole admitted short-circuit condition: one if with two
+            # edges for the whole conjunction. Any other && is rejected.
+            bit = self.site('statements', 'if')
+            self.probe(bit)
+            yes = self.site('branches', 'true')
+            no = self.site('branches', 'false')
+            self.output.append(self.take())
+            then = self.arm(yes)
+            self.output.append('else')
+            otherwise = self.arm(no, False)
+            self.outcomes.setdefault(text, []).append((yes, no))
+            return bit, (then, otherwise)
+        bit, action = super().statement()
+        if text.startswith('if ') and isinstance(action, tuple):
+            self.outcomes.setdefault(text, []).append(tuple(edge for edge, _ in action))
+        return bit, action
+
+    @staticmethod
+    def _config(name):
+        return {'fetch': '-fetch' in name, 'aa': '-aa' in name, 'gamma': '-gamma' in name,
+                'dither': '-gammadither' in name or '-partial' in name, 'serrate': '-serrate' in name}
+
+    def validate_scale(self, name, expected, words):
+        cfg = self._config(name)
+        require(cfg['fetch'] == self.dual, f'{name}: VI scale variant/name mismatch')
+        x_add = 1536 if cfg['aa'] else 1024
+        y_add = 512 if cfg['aa'] and cfg['fetch'] else 1536 if cfg['aa'] else 1024
+        serrate_text = 'if ((coord.y & registers.serrate_mask) != registers.serrate_select)'
+        bug_text = 'if (coord.y != 0 && base_coord.y == prev_y && base_coord.y != next_y)'
+        for lane in range(self.invocations):
+            x, y = lane % 2, lane // 2
+            discard = cfg['serrate'] and (y & 1) != 0
+            live = not discard
+            coord_y = y >> 1 if cfg['serrate'] else y
+            yy = coord_y * y_add
+            bug = (coord_y != 0 and (yy >> 10) == ((yy - y_add) >> 10) and (yy >> 10) != ((yy + y_add) >> 10))
+
+            def pair(active, outcome):
+                return (int(active and outcome), int(active and not outcome))
+
+            wanted = {
+                serrate_text: [pair(True, discard)],
+                'if (GAMMA_DITHER)': [pair(live and cfg['gamma'], cfg['dither']),
+                                      pair(live, cfg['dither']),
+                                      pair(live and not cfg['gamma'], cfg['dither'])],
+                'if (SCALE_AA)': [pair(live, cfg['aa'])],
+                'if (GAMMA_ENABLE)': [pair(live, cfg['gamma'])],
+            }
+            if self.dual:
+                wanted[bug_text] = [pair(live, bug)]
+            start = lane * self.stride
+            for condition, outcomes in wanted.items():
+                mapped = self.outcomes.get(condition, [])
+                require(len(mapped) == len(outcomes), f'{name}: unmapped VI scale branch: {condition}')
+                for index, want in enumerate(outcomes):
+                    actual = tuple(words[start + bit.bit_length() - 1] for bit in mapped[index])
+                    require(actual == want, f'{name}: wrong VI scale path in lane {lane}: {condition}')
+
+    def metrics(self, words):
+        require(words and len(words) % (self.invocations * self.stride) == 0, 'Missing VI scale fragments')
+        totals = defaultdict(int)
+        for start in range(0, len(words), self.stride):
+            counts = {1 << i: n for i, n in enumerate(words[start:start + self.stride])}
+            calls = defaultdict(int, main=1)
+
+            def walk(body, count):
+                returned = 0
+                for bit, action in body:
+                    require(counts[bit] == count, 'Inconsistent scale statement count')
+                    if isinstance(action, tuple) and action and action[0] == 'multi':
+                        for extra in action[1]:
+                            require(counts[extra] == count, 'Inconsistent scale gamma row count')
+                    elif action in ('return', 'discard'):
+                        returned += count
+                        count = 0
+                    elif isinstance(action, str):
+                        calls[action] += count
+                    elif action:
+                        require(sum(counts[b] for b, _ in action) == count, 'Missing VI scale branch outcome')
+                        exits = sum(walk(child, counts[edge]) for edge, child in action)
+                        returned += exits
+                        count -= exits
+                return returned
+
+            for name, (entry, body) in reversed(self.functions.items()):
+                require(counts[entry] == calls[name], 'Inconsistent scale call count')
+                walk(body, calls[name])
+            require(not any(words[start + len(self.points):start + self.stride]), 'Unknown VI scale counters')
+            for bit, value in counts.items():
+                totals[bit] += value
+        return counted_metrics(self.points, totals)
+
+
 def counted_metrics(points, totals):
     result = {'lines': [], 'statements': [], 'branches': [], 'functions': [], 'na': {}}
     lines = defaultdict(int)
@@ -618,6 +804,8 @@ def cases(root, paths, variant):
                 src = root / path
                 if src.name in ('vi_divot.frag', 'vi_fetch.frag'):
                     mapped[path] = ViFilter(src, variant == 'vulkan-vi-fetch-bug')
+                elif src.name == 'vi_scale.frag':
+                    mapped[path] = ViScale(src, variant == 'vulkan-vi-fetch-bug')
                 elif variant == 'vulkan-upscale':
                     mapped[path] = UpscaleDomain(src)
                 else:
@@ -695,6 +883,8 @@ def normalize(root: Path, out: Path, paths: list[str], variant: str) -> dict:
                 shader.validate_dispatch(name, words)
             if shader.fetch:
                 shader.validate_fetch(name, expected, words)
+            if shader.scale:
+                shader.validate_scale(name, expected, words)
             traces[path, shader].extend(words)
             offset += shader.trace.size
     require(set(out.glob('*.bin')) == files, 'Unexpected shader readback')

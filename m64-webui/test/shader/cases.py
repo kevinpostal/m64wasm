@@ -77,6 +77,80 @@ COPY = bytes((74,93,110,7, 56,78,98,7))
 DITHER = bytes((72,86,106,7, 59,73,99,7))
 DITHER_BUG = bytes((71,85,105,7, 59,71,97,7))
 
+# --- vi_scale -------------------------------------------------------------
+# Input is a 4x4x2 R8G8B8A8_UINT array (graphics.c fills it with the same
+# formula); layer 1 is layer 0 + 100 per channel, so every bug-slice lerp
+# has a positive difference. Push constants are all zero except frame_count
+# 7, x_add/y_add (1024 plain, 1536 AA half-lerp, 512 fetch-bug AA) and a
+# serrate shift/mask of 1 in serrate cases. VI_STATUS bit 18 is SCALE_AA,
+# bit 3 GAMMA_ENABLE, bit 2 GAMMA_DITHER; FETCH_BUG (spec id 2) follows the
+# variant. Name tokens mirror graphics.c and shader.ViScale._config.
+def _scale_texel(layer, x, y):
+    return tuple(v + 100 * layer for v in (16 + 32 * x + 8 * y, 24 + 16 * x + 8 * y, 32 + 8 * x + 16 * y))
+
+
+def _scale_lerp(a, b, frac):
+    return tuple((aa + (((((bb - aa) & 0xffffffff) * frac + 16) & 0xffffffff) >> 5)) & 0xff
+                 for aa, bb in zip(a, b))
+
+
+def _scale_gamma(index):
+    return (index * 73 + 19) & 0xff
+
+
+def _scale_seed(x, y, frame):
+    seed = [x & 0xffffffff, y & 0xffffffff, frame & 0xffffffff]
+    for _ in range(3):
+        seed = [(((seed[0] >> 8) ^ seed[1]) * 1103515245) & 0xffffffff,
+                (((seed[1] >> 8) ^ seed[2]) * 1103515245) & 0xffffffff,
+                (((seed[2] >> 8) ^ seed[0]) * 1103515245) & 0xffffffff]
+    return seed[0] >> 16
+
+
+def _scale_expected(name):
+    fetch = '-fetch' in name
+    aa = '-aa' in name
+    gamma = '-gamma' in name
+    dither = '-gammadither' in name or '-partial' in name
+    serrate = '-serrate' in name
+    x_add = 1536 if aa else 1024
+    y_add = 512 if aa and fetch else 1536 if aa else 1024
+    out = bytearray()
+    for lane in range(4):
+        frag_x, frag_y = lane % 2, lane // 2
+        if serrate and (frag_y & 1) != 0:
+            out += bytes((255, 0, 255, 255))  # discard: magenta clear remains
+            continue
+        coord_x, coord_y = frag_x, frag_y >> 1 if serrate else frag_y
+        xx, yy = coord_x * x_add, coord_y * y_add
+        base = (xx >> 10, yy >> 10)
+        bug = 0
+        if fetch and coord_y != 0 and base[1] == (yy - y_add) >> 10 and base[1] != (yy + y_add) >> 10:
+            bug = 1
+        color = _scale_texel(0, *base)
+        if aa:
+            x_frac, y_frac = (xx >> 5) & 31, (yy >> 5) & 31
+            c10 = _scale_texel(0, base[0] + 1, base[1])
+            c01 = _scale_texel(bug, base[0], base[1] + 1)
+            c11 = _scale_texel(bug, base[0] + 1, base[1] + 1)
+            color = _scale_lerp(_scale_lerp(color, c01, y_frac), _scale_lerp(c10, c11, y_frac), x_frac)
+        seed = _scale_seed(coord_x, coord_y, 7) if dither else 0
+        if gamma:
+            if dither:
+                full = (seed & 0x3f, (seed >> 6) & 0x3f, ((seed >> 9) & 0x38) | (seed & 7))
+                color = tuple(_scale_gamma((channel << 6) + full[i] + 256) for i, channel in enumerate(color))
+            else:
+                color = tuple(_scale_gamma(channel) for channel in color)
+        elif dither:
+            color = tuple(min(channel + ((seed >> i) & 1), 255) for i, channel in enumerate(color))
+        out += bytes(color) + b'\xff'
+    return bytes(out)
+
+
+SCALE_STAGES = (RDP + 'fullscreen.vert', RDP + 'vi_scale.frag')
+SCALE_NAMES = ('scale', 'scale-aa', 'scale-gamma', 'scale-gammadither', 'scale-partial', 'scale-serrate')
+SCALE_FETCH_NAMES = tuple(name.replace('scale', 'scale-fetch', 1) for name in SCALE_NAMES)
+
 CASES = {
     'gles300': {
         'texture': (GLES, ('m64-webui/code/shader_vert.hlsl', 'm64-webui/code/shader_frag.hlsl')),
@@ -94,11 +168,13 @@ CASES = {
         for phase in ('pre', 'post') for width, (ref, color, hidden) in UPSCALE.items()
     },
     'vulkan-vi-fetch-bug': {
+        **{name: (_scale_expected(name), SCALE_STAGES) for name in SCALE_FETCH_NAMES},
         'divot-fetch': (DIVOT + FETCH_BUG, DIVOT_STAGES),
         'fetch-bug': (AA + COPY + AA_BUG + COPY, FETCH_STAGES),
         'fetch-bug-dither': (AA + DITHER + AA_BUG + DITHER_BUG, FETCH_STAGES),
     },
     'vulkan-vi': {
+        **{name: (_scale_expected(name), SCALE_STAGES) for name in SCALE_NAMES},
         'divot': (DIVOT, DIVOT_STAGES),
         'fetch': (AA + COPY, FETCH_STAGES),
         'fetch-dither': (AA + DITHER, FETCH_STAGES),

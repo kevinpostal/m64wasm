@@ -24,6 +24,7 @@ struct Buffer buffer(size_t size)
     VkBufferCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                 VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
                  VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
     };
     VK(vkCreateBuffer(device, &info, NULL, &b.handle));
@@ -90,6 +91,21 @@ void bind_storage_image(VkImageView view)
     update_image(view, VK_NULL_HANDLE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_IMAGE_LAYOUT_GENERAL);
 }
 
+void bind_texel_buffer(VkBufferView view)
+{
+    VkWriteDescriptorSet write = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[1], .dstBinding = 0,
+        .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+        .pTexelBufferView = &view,
+    };
+    vkUpdateDescriptorSets(device, 1, &write, 0, NULL);
+}
+
+void bind_two_sets(void)
+{
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, sets, 0, NULL);
+}
+
 void bind_sets(VkPipelineBindPoint point)
 {
     vkCmdBindDescriptorSets(cmd, point, layout, 0, point == VK_PIPELINE_BIND_POINT_GRAPHICS ? 1 : 2, sets, 0, NULL);
@@ -116,6 +132,7 @@ int main(int argc, char **argv)
     int draw = argc == 5, probed = !strcmp(argv[2], "probed");
     int vram = !draw && !strncmp(argv[1], "extract-", 8);
     int upscale = !draw && !strncmp(argv[1], "upscale-", 8);
+    int scale = draw && !strncmp(argv[1], "scale", 5);
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
     VkInstanceCreateInfo instance_info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
     VkInstance instance;
@@ -158,7 +175,8 @@ int main(int argc, char **argv)
     // Upscaling consumes bindings 0..4 for RDRAM and uses 5 for counters.
     const unsigned bindings0 = upscale ? 6 : 5;
     VkDescriptorPoolSize sizes[] = {
-        {first, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, bindings0 - 1}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
+        {first, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, bindings0 - 1},
+        {scale ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
     };
     VkDescriptorPoolCreateInfo pool_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 2, .poolSizeCount = 3, .pPoolSizes = sizes,
@@ -170,7 +188,8 @@ int main(int argc, char **argv)
         VkDescriptorType type = i ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : first;
         bindings[i] = (VkDescriptorSetLayoutBinding){i, type, 1, VK_SHADER_STAGE_ALL, NULL};
     }
-    bindings[bindings0] = (VkDescriptorSetLayoutBinding){0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_ALL, NULL};
+    bindings[bindings0] = (VkDescriptorSetLayoutBinding){
+        0, scale ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_ALL, NULL};
     VkDescriptorSetLayout layouts[2];
     for (int i = 0; i < 2; i++) {
         VkDescriptorSetLayoutCreateInfo info = {
@@ -187,6 +206,8 @@ int main(int argc, char **argv)
     VkPushConstantRange push = {VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(float)};
     if (draw && !strncmp(argv[1], "fetch", 5))
         push = (VkPushConstantRange){VK_SHADER_STAGE_FRAGMENT_BIT, 0, 2 * sizeof(int32_t)};
+    if (scale)
+        push = (VkPushConstantRange){VK_SHADER_STAGE_FRAGMENT_BIT, 0, 10 * sizeof(int32_t)};
     if (vram) push = (VkPushConstantRange){VK_SHADER_STAGE_COMPUTE_BIT, 0, 6 * sizeof(int32_t)};
     if (upscale) push = (VkPushConstantRange){VK_SHADER_STAGE_COMPUTE_BIT, 0, 3 * sizeof(uint32_t)};
     VkPipelineLayoutCreateInfo pipeline_info = {

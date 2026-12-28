@@ -51,16 +51,16 @@ void transition(struct Image img, VkImageLayout from, VkImageLayout to)
 }
 
 static VkPipeline create_pipeline(VkShaderModule vert, VkShaderModule frag, VkFormat format, uint32_t outputs,
-                                  const int32_t *vi_status)
+                                  const int32_t *spec_values, unsigned spec_count)
 {
-    VkSpecializationMapEntry status = {1, 0, sizeof(*vi_status)};
-    VkSpecializationInfo specialization = {1, &status, sizeof(*vi_status), vi_status};
+    VkSpecializationMapEntry entries[] = {{1, 0, sizeof(int32_t)}, {2, sizeof(int32_t), sizeof(int32_t)}};
+    VkSpecializationInfo specialization = {spec_count, entries, spec_count * sizeof(int32_t), spec_values};
     VkFormat formats[] = {format, format};
     VkPipelineShaderStageCreateInfo stages[] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
          .module = vert, .pName = "main"},
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-         .module = frag, .pName = "main", .pSpecializationInfo = vi_status ? &specialization : NULL},
+         .module = frag, .pName = "main", .pSpecializationInfo = spec_values ? &specialization : NULL},
     };
     VkPipelineRenderingCreateInfo rendering = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = outputs,
@@ -104,7 +104,11 @@ void graphics(const char *name, const char *vert, const char *frag, int probed)
     int bug = !strcmp(name, "fetch-bug") || !strcmp(name, "fetch-bug-dither");
     int fetch = bug || !strcmp(name, "fetch") || !strcmp(name, "fetch-dither");
     int dual = bug || !strcmp(name, "divot-fetch");
-    CHECK(fetch || divot || deinterlace || !strcmp(name, "blend"));
+    int scale = !strncmp(name, "scale", 5);
+    int scale_aa = scale && strstr(name, "-aa");
+    int scale_fetch = scale && !strncmp(name, "scale-fetch", 11);
+    int scale_serrate = scale && strstr(name, "-serrate");
+    CHECK(fetch || divot || deinterlace || scale || !strcmp(name, "blend"));
     const uint8_t pixels[] = {255,0,0,255, 0,255,0,128, 0,0,255,64, 255,255,255,0};
     const uint8_t cache[] = {
         10,50,90,7, 30,10,50,7, 20,30,70,7, 40,20,80,3,
@@ -120,13 +124,24 @@ void graphics(const char *name, const char *vert, const char *frag, int probed)
         [3] = {[1] = {160,80,208,7}, {74,93,110,7}, {56,78,98,7}, {152,56,72,7}},
         [4] = {[1] = {80,92,111,7}, {75,80,104,7}, {78,95,127,7}, {63,72,100,7}},
     };
-    uint32_t outputs = dual ? 2 : 1, layers = divot ? 2 : 1;
-    VkFormat format = divot || fetch ? VK_FORMAT_R8G8B8A8_UINT : VK_FORMAT_R8G8B8A8_UNORM;
-    struct Buffer upload = buffer(fetch ? sizeof(vram) : divot ? sizeof(cache) : sizeof(pixels));
+    uint8_t scale_data[2 * 4 * 4 * 4];
+    for (unsigned layer = 0; layer < 2; layer++)
+        for (unsigned y = 0; y < 4; y++)
+            for (unsigned x = 0; x < 4; x++) {
+                uint8_t *texel = scale_data + ((layer * 4 + y) * 4 + x) * 4;
+                texel[0] = (uint8_t)(16 + 32 * x + 8 * y + 100 * layer);
+                texel[1] = (uint8_t)(24 + 16 * x + 8 * y + 100 * layer);
+                texel[2] = (uint8_t)(32 + 8 * x + 16 * y + 100 * layer);
+                texel[3] = 255;
+            }
+    uint32_t outputs = dual ? 2 : 1, layers = divot || scale ? 2 : 1;
+    VkFormat format = divot || fetch || scale ? VK_FORMAT_R8G8B8A8_UINT : VK_FORMAT_R8G8B8A8_UNORM;
+    VkFormat out_format = divot || fetch ? VK_FORMAT_R8G8B8A8_UINT : VK_FORMAT_R8G8B8A8_UNORM;
+    struct Buffer upload = buffer(scale ? sizeof(scale_data) : fetch ? sizeof(vram) : divot ? sizeof(cache) : sizeof(pixels));
     struct Buffer readback = buffer(16 * outputs), vertices = buffer(3 * sizeof(uint32_t));
-    struct Buffer fragments = buffer(4 * (fetch ? 96 : divot ? 64 : 1) * sizeof(uint32_t));
-    memcpy(upload.words, fetch ? (const void *)vram : divot ? cache : pixels, upload.size);
-    const VkExtent3D extent = {2, 2, 1}, source = {fetch ? 6 : divot ? 4 : 2, fetch ? 6 : 2, 1};
+    struct Buffer fragments = buffer(4 * (fetch || scale ? 96 : divot ? 64 : 1) * sizeof(uint32_t));
+    memcpy(upload.words, scale ? (const void *)scale_data : fetch ? (const void *)vram : divot ? cache : pixels, upload.size);
+    const VkExtent3D extent = {2, 2, 1}, source = {scale ? 4 : fetch ? 6 : divot ? 4 : 2, scale ? 4 : fetch ? 6 : 2, 1};
     struct Image input = create_image(format, source, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, layers);
     struct Image output[2];
     VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers}, .imageExtent = source};
@@ -152,16 +167,52 @@ void graphics(const char *name, const char *vert, const char *frag, int probed)
         if (strstr(name, "-dither"))
             vi_status |= 1 << 16;
     }
+    int32_t scale_spec[2] = {0, 0};
+    const int32_t *spec = fetch ? &vi_status : NULL;
+    unsigned spec_count = fetch ? 1 : 0;
+    struct Buffer gamma = {0};
+    VkBufferView gamma_view = VK_NULL_HANDLE;
+    if (scale) {
+        int32_t status = 0;
+        if (scale_aa)
+            status |= 1 << 18;
+        if (strstr(name, "-gamma"))
+            status |= 1 << 3;
+        if (strstr(name, "-gammadither") || strstr(name, "-partial"))
+            status |= 1 << 2;
+        scale_spec[0] = status;
+        scale_spec[1] = scale_fetch ? 1 : 0;
+        spec = scale_spec;
+        spec_count = 2;
+        const int32_t push[10] = {0, 0, 0, 0, scale_aa ? 1536 : 1024,
+                                  scale_aa ? (scale_fetch ? 512 : 1536) : 1024, 7,
+                                  scale_serrate ? 1 : 0, scale_serrate ? 1 : 0, 0};
+        vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), push);
+        gamma = buffer(256 + 256 * 64);
+        uint8_t *entries = (uint8_t *)gamma.words;
+        for (unsigned i = 0; i < 256 + 256 * 64; i++)
+            entries[i] = (uint8_t)(i * 73 + 19);
+        VkBufferViewCreateInfo view = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, .buffer = gamma.handle,
+            .format = VK_FORMAT_R8_UINT, .offset = 0, .range = 256 + 256 * 64,
+        };
+        VK(vkCreateBufferView(device, &view, NULL, &gamma_view));
+    }
     bind_image(input.view, sampler);
     bind_buffer(0, 3, vertices);
     bind_buffer(0, 4, fragments);
-    bind_sets(VK_PIPELINE_BIND_POINT_GRAPHICS);
+    if (scale) {
+        bind_texel_buffer(gamma_view);
+        bind_two_sets();
+    } else {
+        bind_sets(VK_PIPELINE_BIND_POINT_GRAPHICS);
+    }
     VkShaderModule vs = module(vert), fs = module(frag);
-    VkPipeline pipeline = create_pipeline(vs, fs, format, outputs, fetch ? &vi_status : NULL);
+    VkPipeline pipeline = create_pipeline(vs, fs, out_format, outputs, spec, spec_count);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     VkRenderingAttachmentInfo target[2];
     for (unsigned i = 0; i < outputs; ++i) {
-        output[i] = image(format, extent, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        output[i] = image(out_format, extent, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         transition(output[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         target[i] = (VkRenderingAttachmentInfo) {
             .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = output[i].view,
@@ -193,6 +244,10 @@ void graphics(const char *name, const char *vert, const char *frag, int probed)
     destroy(input);
     for (unsigned i = 0; i < outputs; ++i)
         destroy(output[i]);
+    if (scale) {
+        vkDestroyBufferView(device, gamma_view, NULL);
+        release(gamma);
+    }
     release(upload);
     release(readback);
     release(vertices);
