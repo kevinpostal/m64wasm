@@ -687,7 +687,7 @@ void LDV(unsigned vt, unsigned element, signed offset, unsigned base)
         VR_S(vt, e+0x4) = *(pi16)(DMEM + addr + HES(0x002));
         VR_S(vt, e+0x6) = *(pi16)(DMEM + addr + HES(0x004));
         break;
-    case 07: /* standard ABI ucodes (unlike e.g. MusyX w/ even addresses) */
+    default: /* 07: standard ABI ucodes (unlike e.g. MusyX w/ even addresses) */
         VR_A(vt, e+0x0) = DMEM[addr - BES(0x000)];
         addr += 0x001;
         addr &= 0x00000FFF;
@@ -818,7 +818,7 @@ void SDV(unsigned vt, unsigned element, signed offset, unsigned base)
         *(pi16)(DMEM + addr + HES(0x002)) = VR_S(vt, e+0x4);
         *(pi16)(DMEM + addr + HES(0x004)) = VR_S(vt, e+0x6);
         break;
-    case 07: /* "Tetrisphere" audio ucode */
+    default: /* 07: "Tetrisphere" audio ucode */
         DMEM[addr - BES(0x000)] = VR_A(vt, e+0x0);
         addr = (addr + 0x001) & 0x00000FFF;
         DMEM[addr + BES(0x000)] = VR_U(vt, e+0x1);
@@ -958,7 +958,7 @@ void LPV(unsigned vt, unsigned element, signed offset, unsigned base)
         VR[vt][06] = DMEM[addr + BES(0x004)] << 8;
         VR[vt][07] = DMEM[addr + BES(0x005)] << 8;
         break;
-    case 07: /* F3DZEX 2.08J "Doubutsu no Mori" (Animal Forest) CPU CFB */
+    default: /* 07: F3DZEX 2.08J "Doubutsu no Mori" (Animal Forest) CPU CFB */
         VR[vt][00] = DMEM[addr + BES(0x007)] << 8;
         addr += 0x008;
         addr &= 0x00000FFF;
@@ -1074,7 +1074,7 @@ void LUV(unsigned vt, unsigned element, signed offset, unsigned base)
         VR[vt][06] = DMEM[addr + BES(0x004)] << 7;
         VR[vt][07] = DMEM[addr + BES(0x005)] << 7;
         break;
-    case 07: /* PKMN Puzzle League HVQM decoder */
+    default: /* 07: PKMN Puzzle League HVQM decoder */
         VR[vt][00] = DMEM[addr + BES(0x007)] << 7;
         addr += 0x008;
         addr &= 0x00000FFF;
@@ -1185,7 +1185,7 @@ void SPV(unsigned vt, unsigned element, signed offset, unsigned base)
         DMEM[addr + BES(0x004)] = (u8)(VR[vt][06] >> 8);
         DMEM[addr + BES(0x005)] = (u8)(VR[vt][07] >> 8);
         break;
-    case 07: /* F3DZEX 2.08J "Doubutsu no Mori" (Animal Forest) CPU CFB */
+    default: /* 07: F3DZEX 2.08J "Doubutsu no Mori" (Animal Forest) CPU CFB */
         DMEM[addr + BES(0x007)] = (u8)(VR[vt][00] >> 8);
         addr += 0x008;
         addr &= 0x00000FFF;
@@ -1400,7 +1400,7 @@ void LQV(unsigned vt, unsigned element, signed offset, unsigned base)
         VR_S(vt,e+0x0) = *(pi16)(DMEM + addr + HES(0x00C));
         VR_S(vt,e+0x2) = *(pi16)(DMEM + addr + HES(0x00E));
         break;
-    case 0xE/2: /* "Conker's Bad Fur Day" audio microcode by Rareware */
+    default: /* 0xE/2: "Conker's Bad Fur Day" audio microcode by Rareware */
         VR_S(vt,e+0x0) = *(pi16)(DMEM + addr + HES(0x00E));
         break;
     }
@@ -1466,7 +1466,7 @@ void LRV(unsigned vt, unsigned element, signed offset, unsigned base)
     case 0x2/2:
         VR[vt][07] = *(pi16)(DMEM + addr + HES(0x000));
         break;
-    case 0x0/2:
+    default: /* 0x0/2: aligned, no halfwords to transfer */
         break;
     }
     return;
@@ -1594,7 +1594,7 @@ void SRV(unsigned vt, unsigned element, signed offset, unsigned base)
     case 0x2/2:
         *(pi16)(DMEM + addr + HES(0x000)) = VR[vt][07];
         break;
-    case 0x0/2:
+    default: /* 0x0/2: aligned, no halfwords to transfer */
         break;
     }
     return;
@@ -1818,6 +1818,7 @@ static INLINE int REGIMM(u32 inst, u32 PC)
         break;
     default:
         res_S();
+        return 0; /* No branch target was set. */
     }
     return 1;
 }
@@ -1884,13 +1885,13 @@ static INLINE void COP2(u32 inst)
     const unsigned int e  = op & 0xF; /* With Intel, LEA offsets beat ANDing. */
 #endif
 
-    switch (op) {
 #ifdef ARCH_MIN_SSE2
-        v16 target;
+    v16 target;
 #else
-        register unsigned int i;
+    register unsigned int i;
 #endif
 
+    switch (op) {
     case 000:
         MFC2(vt, vs, vd >> 1);
         break;

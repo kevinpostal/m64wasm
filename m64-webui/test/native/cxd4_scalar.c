@@ -334,6 +334,16 @@ static void broadcasts(void)
 
 static void reserved_instructions(void)
 {
+    /* A reserved REGIMM must not reuse the previous task's jump target. */
+    const u32 jump[] = {I(2, 0, 0, 3), I(9, 0, 1, 1), I(9, 0, 1, 99)};
+    RUN(jump);
+    assert(SR[1] == 1);
+    const u32 reserved[] = {I(1, 0, 2, 0), I(9, 1, 1, 1), I(9, 1, 1, 40)};
+    expect_cxd4_message("RESERVED.");
+    RUN(reserved);
+    expect_cxd4_message(NULL);
+    assert(SR[1] == 42);
+
     const u32 invalid[] = {0xffffffff, 0x3f, I(16, 1, 0, 0), I(18, 1, 0, 0)};
     for (unsigned i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i) {
         const u32 program[] = {invalid[i], I(9, 0, 1, 42)};
