@@ -1281,7 +1281,7 @@
   "m64-webui/dist/index.html": {"class":"production","lanes":{"web":["istanbul"]},"evidence":"Inline scripts and DOM event attributes"},
   "m64-webui/dist/input_controller.js": {"class":"production","lanes":{"web":["istanbul"]},"evidence":"Runtime script: input_controller.js"},
   "m64-webui/dist/n64wasm.js": {"class":"generated","lanes":{},"evidence":"Emscripten output moved to dist by code/Makefile:214-244","sha256":"211f061ac682992368c85a38413ae70ab450071affe65f1802dc61fe94f60f28"},
-  "m64-webui/dist/n64wasm.wasm": {"class":"generated","lanes":{},"evidence":"Emscripten output moved to dist by code/Makefile:214-244","sha256":"ac683444ff05b5872348bf02ef0b6e307a490a2c8d92254cfe08ca8c305e25b2"},
+  "m64-webui/dist/n64wasm.wasm": {"class":"generated","lanes":{},"evidence":"Emscripten output moved to dist by code/Makefile:214-244","sha256":"dd9cd6958b3ebc7d5aa101465e10dc906e8076eea460854620694964eaf0c16a"},
   "m64-webui/dist/netplay-dedicated.js": {"class":"production","lanes":{"web":["istanbul"]},"evidence":"Runtime script: netplay-dedicated.js"},
   "m64-webui/dist/netplay-serverless.js": {"class":"production","lanes":{"web":["istanbul"]},"evidence":"Runtime script: netplay-serverless.js"},
   "m64-webui/dist/netplay.js": {"class":"production","lanes":{"web":["istanbul"]},"evidence":"Runtime script: netplay.js"},
