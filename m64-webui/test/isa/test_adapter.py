@@ -10,6 +10,62 @@ import isa
 from units import _audio
 
 
+class CoroutineControls(unittest.TestCase):
+    def test_unexecuted_switch_and_missing_instruction_keep_zero_hits(self):
+        root = Path(__file__).resolve().parents[3]
+        for variant, (name, *_) in isa.SWAPS.items():
+            path = 'm64-webui/code/src/libretro-common/libco/' + name
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp)
+                isa.collect(root, out, [path], variant)
+                points = isa.normalize(root, out, [path], variant)[path]
+                self.assertEqual([p[-1] for p in points['functions']], [2])
+                self.assertEqual({p[-1] for p in points['lines']}, {2})
+                report, = json.loads((out / 'isa.json').read_bytes())
+                idle = isa._points(dict(report, runs=[]))
+                self.assertEqual([p[-1] for p in idle['functions']], [0])
+                self.assertEqual({p[-1] for p in idle['lines']}, {0})
+                partial = isa._points(dict(report, runs=[report['runs'][0][:-1]]))
+                self.assertEqual([p[:5] for p in partial['lines'] if not p[-1]], [points['lines'][-1][:5]])
+
+                # A correct source digest alone cannot validate the location
+                # of the last instruction (e.g. a shifted initializer).
+                report['listing'][-1][0] += 1
+                (out / 'isa.json').write_text(json.dumps([report]))
+                with self.assertRaisesRegex(ValueError, 'Wrong libco source map'):
+                    isa.normalize(root, out, [path], variant)
+
+    def test_data_bytes_must_match_whole_disassembled_instructions(self):
+        libco = Path(__file__).resolve().parents[2] / 'code/src/libretro-common/libco'
+        for variant in ('x86-fastcall-bytes', 'amd64-sysv-bytes'):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
+                report = isa._assemble(libco, isa.SWAPS[variant][0], variant, Path(tmp))
+                code, _, _, _, _ = isa._decode(report)
+                dump = report['dump'].replace(code[-2:].hex(' '), 'ff e1', 1)
+                with self.assertRaisesRegex(ValueError, 'Instruction bytes mismatch'):
+                    isa._decode(dict(report, dump=dump))
+                # Retain every byte but move one across a source boundary.
+                first, second = report['listing'][:2]
+                second[1] = first[1][-2:] + second[1]
+                first[1] = first[1][:-2]
+                with self.assertRaisesRegex(ValueError, 'Instruction bytes mismatch'):
+                    isa._decode(report)
+
+    def test_inline_switch_requires_both_active_handle_relocations(self):
+        libco = Path(__file__).resolve().parents[2] / 'code/src/libretro-common/libco'
+        with tempfile.TemporaryDirectory() as tmp:
+            report = isa._assemble(libco, 'amd64.c', 'amd64-sysv-inline', Path(tmp))
+            dump = re.sub(r'^.*R_X86_64_PC32.*$', '', report['dump'], count=1, flags=re.M)
+            with self.assertRaisesRegex(ValueError, 'Missing or misplaced co_active_handle'):
+                isa._decode(dict(report, dump=dump))
+            dump = report['dump'].replace('.bss.co_active_handle-', '.bss.co_active_buffer-', 1)
+            with self.assertRaisesRegex(ValueError, 'Invalid co_active_handle'):
+                isa._decode(dict(report, dump=dump))
+            report['listing'][0], report['listing'][1] = report['listing'][1], report['listing'][0]
+            with self.assertRaisesRegex(ValueError, 'Inline instruction mismatch'):
+                isa._decode(report)
+
+
 class AssemblyControls(unittest.TestCase):
     def test_debug_info_must_not_change_inline_instructions(self):
         audio = Path(__file__).resolve().parents[2] / 'code/src/libretro-common/audio/conversion'

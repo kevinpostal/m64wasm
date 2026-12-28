@@ -1,8 +1,7 @@
 """Read back GPU probes for a restricted GLSL subset without short circuits.
 
-Single-visit programs use one bit per site. Repeated calls in the divot
-filter and upscaling passes use per-invocation counters. Only the upscaler's
-bounded sample loops and non-fallthrough switch are admitted.
+Single-visit programs use one bit per site. The VI filters and upscaling
+passes use per-invocation counters for repeated calls and bounded loops.
 """
 
 from collections import defaultdict
@@ -45,6 +44,8 @@ VRAM_DECLARATION = re.compile(r'''
 ''', re.X)
 
 
+FETCH_BUILTINS = BUILTINS | {'min', 'max', 'mix', 'equal', 'clamp', 'uvec3'}
+VI_DEBUG = {'vi_debug.h': '03e9acde344bb660230411f3024bc24894e4645f5902133884a6b43142b6c86b'}
 UPSCALE_BUILTINS = BUILTINS | {'uint8_t', 'uint16_t'}
 UPSCALE_DECLARATION = re.compile(r'''
     \#include\ "(?:small_types|fb_formats)\.h"
@@ -60,14 +61,16 @@ def require(ok, message):
 
 
 class Shader:
+    builtins = BUILTINS
     counted = False
+    fetch = False
     upscale = False
 
-    def __init__(self, source, stage, es, vram_dir=None):
-        self.source = self.original = source
+    def __init__(self, source, stage, es, include_dir=None, original=None):
+        self.source = self.original = source if original is None else original
         self.invocations, self.index = STAGES[stage]
         self.es = es
-        self.vram = vram_dir is not None and not self.upscale
+        self.vram = include_dir is not None and not (self.upscale or self.counted)
         self.called = False
         if self.vram:
             require(stage == 'comp' and not es, 'Invalid VRAM stage')
@@ -91,6 +94,8 @@ class Shader:
         if self.peek() == '#extension GL_EXT_samplerless_texture_functions : require':
             self.take()
         while (DECLARATION.fullmatch(self.peek()) or (self.vram and VRAM_DECLARATION.fullmatch(self.peek()))
+               or (self.counted and self.peek() == '#include "vi_debug.h"')
+               or (self.fetch and self.peek() in ('ivec2 pix;', '#include "small_types.h"', '#include "vi_status.h"'))
                or (self.upscale and UPSCALE_DECLARATION.fullmatch(self.peek()))):
             declaration = self.take()
             if not declaration.endswith(';') and not declaration.startswith('#include'):
@@ -103,12 +108,12 @@ class Shader:
         header = '\n'.join(lines[:self.current()[0] - 1])
         if self.vram:
             require('layout(local_size_x = 16, local_size_y = 8) in;' in header, 'Unknown workgroup dimensions')
-        if vram_dir is not None:
-            headers = self.headers if self.upscale else VRAM_HEADERS
+        if include_dir is not None:
+            headers = VRAM_HEADERS if self.vram else self.headers
             require(header.count('#include') == len(headers), 'Unexpected shader include')
             body_tokens = set(re.findall(r'\w+', '\n'.join(lines[self.current()[0] - 1:])))
             for filename, digest in headers.items():
-                contents = (vram_dir / filename).read_bytes()
+                contents = (include_dir / filename).read_bytes()
                 require(sha256(contents).hexdigest() == digest, f'Unreviewed GLSL include: {filename}')
                 directive = f'#include "{filename}"'
                 require(header.count(directive) == source.count(directive.encode()) == 1,
@@ -130,14 +135,21 @@ class Shader:
                 match = re.fullmatch(r'uvec4 (fetch_color)\(ivec2 \w+\)', self.peek())
             if self.upscale and not match:
                 match = re.fullmatch(r'void ((?:copy|update)_rdram_(?:8|16|32))\(uint index\)', self.peek())
-            if self.counted and not match:
+            if self.fetch and not match:
+                match = (re.fullmatch(r'uvec4 (fetch_color_offset)\(ivec2 offset\)', self.peek()) or
+                         re.fullmatch(r'void (check_neighbor)\(uvec4 candidate,', self.peek()))
+            elif self.counted and not match:
                 match = (re.fullmatch(r'void (swap)\(inout uint a, inout uint b\)', self.peek()) or
                          re.fullmatch(r'uint (median3)\(uint left, uint center, uint right\)', self.peek()))
-            require(match and match[1] not in self.functions and match[1] not in BUILTINS,
+            require(match and match[1] not in self.functions and match[1] not in self.builtins,
                     f'Unsupported shader function: {self.current()}')
             name = match[1]
             bit = self.site('functions', name)
             self.output.append(self.take())
+            if self.fetch and name == 'check_neighbor':
+                for args in ('inout uvec3 lo, inout uvec3 hi,', 'inout uvec3 second_lo, inout uvec3 second_hi)'):
+                    require(self.take() == args, 'Unmapped VI neighbor signature')
+                    self.output.append(args)
             require(self.take() == '{', 'Expected shader function body')
             self.output.append('{')
             if name == 'main' and es:
@@ -167,13 +179,18 @@ class Shader:
             col += text.index(part)
             text = part
         bit = 1 << len(self.points)
-        limit = self.stride if self.upscale else 64 if self.vram or self.counted else 32
+        limit = self.stride if self.upscale or self.counted else 64 if self.vram else 32
         require(bit < 1 << limit, 'Shader exceeds the trace word')
         self.points.append((metric, [line, col, line, col + len(text), label], bit))
         return bit
 
+    def counter(self, bit):
+        return f'atomicAdd(m64Probe[{self.stride}u * ({self.index}) + {bit.bit_length() - 1}u], 1u)'
+
     def probe(self, bit):
-        if self.es:
+        if self.counted or self.upscale:
+            self.output.append(self.counter(bit) + ';')
+        elif self.es:
             self.output.append(f'm64Probe |= {bit}u;')
         else:
             index = self.index
@@ -186,7 +203,7 @@ class Shader:
     def block(self):
         body = []
         while self.peek() != '}':
-            if re.fullmatch(r'uvec4 \w+;', self.peek()):  # No initializer or executable operation.
+            if re.fullmatch(r'uvec[34] \w+;', self.peek()):  # No initializer or executable operation.
                 self.output.append(self.take())
             else:
                 body.append(self.statement())
@@ -206,6 +223,26 @@ class Shader:
         self.output.append('}')
         return bit, body
 
+    def loop(self, variable, start, condition):
+        initializer = f'int {variable} = {start}'
+        increment = f'{variable}++'
+        require(self.peek() == f'for ({initializer}; {condition}; {increment})', 'Unsupported loop header')
+        init = self.site('statements', 'init', initializer)
+        test = self.site('statements', 'test', condition)
+        yes = self.site('branches', 'true', condition)
+        no = self.site('branches', 'false', condition)
+        step = self.site('statements', 'step', increment)
+        self.take()
+        # Preserve scope and evaluate each probe immediately before its expression.
+        self.output.append(f'for (int {variable} = ({self.counter(init)}, {start}); '
+                           f'({self.counter(test)}, {condition}); ({self.counter(step)}, {increment}))')
+        require(self.peek() == '{', 'Missing loop body')
+        _, body = self.arm(yes)
+        # The only exit from these restricted loops is the false edge.
+        self.probe(no)
+        self.loops[init] = test, yes, no, step, body
+        return init, None
+
     def statement(self):
         line, col, text = self.current()
         conditional = re.fullmatch(r'if\s*\(([^;{}]+)\)', text)
@@ -218,6 +255,10 @@ class Shader:
             callee = 'fetch_color'
         elif self.upscale and re.fullmatch(r'(?:copy|update)_rdram_(?:8|16|32)\((?:color|depth)_index\);', text):
             callee = calls[0]
+        elif self.fetch and re.fullmatch(r'check_neighbor\(\w+(?:, \w+){4}\);', text):
+            callee = 'check_neighbor'
+        elif self.fetch and 'fetch_color_offset' in calls and not conditional:
+            callee = 'fetch_color_offset'
         elif self.counted and re.fullmatch(r'swap\(\w+, \w+\);', text):
             callee = 'swap'
         elif self.counted and re.fullmatch(r'uint \w+ = median3\([\w., ]+\);', text):
@@ -225,9 +266,8 @@ class Shader:
         if callee:
             require(callee in self.functions, 'Forward or recursive shader call')
             calls.remove(callee)
-        builtins = UPSCALE_BUILTINS if self.upscale else BUILTINS
         require(not re.search(r'\?|&&|\|\||\^\^|#|\b(?:for|while|do|switch|discard|break|continue)\b', text)
-                and set(calls) <= builtins, f'Unmapped expression at {line}:{col}: {text}')
+                and set(calls) <= self.builtins, f'Unmapped expression at {line}:{col}: {text}')
         bit = self.site('statements', 'if' if conditional else 'statement')
         self.probe(bit)
         if conditional:
@@ -248,8 +288,10 @@ class Shader:
                 self.code[self.pos] = row, start + 5, other[5:]
             otherwise = self.arm(no, other == 'else' or other.startswith('else if'))
             return bit, (then, otherwise)
-        returning = re.fullmatch(r'return(?: \w+)?;', text)
-        require(returning or callee or re.fullmatch(r'(?:\w+\s+)?\w+(?:\.\w+|\[[^;{}]+\])?\s*(?:[+*&]|>>)?=\s*[^;{}]+;', text)
+        returning = re.fullmatch(r'return(?: \w+)?;', text) or (
+            self.fetch and text == 'return texelFetch(uAAInput, pix + offset, 0);')
+        require(returning or (callee and callee != 'fetch_color_offset')
+                or re.fullmatch(r'(?:\w+\s+)?\w+(?:\.\w+|\[[^;{}]+\])?\s*(?:[+*&]|>>)?=\s*[^;{}]+;', text)
                 or (self.upscale and re.fullmatch(r'\w+\.elems\[[^;{}]+\] = [^;{}]+;', text))
                 or re.fullmatch(r'imageStore\([^;{}]+\);', text), f'Unsupported shader statement at {line}:{col}: {text}')
         self.output.append(self.take())
@@ -322,24 +364,30 @@ class Shader:
         return result
 
 
-class DivotFilter(Shader):
+class ViFilter(Shader):
     counted = True
 
     def __init__(self, path, dual):
+        self.fetch = path.name == 'vi_fetch.frag'
+        self.dual = dual
+        self.kind = 'fetch' if self.fetch else 'divot'
+        self.stride = 96 if self.fetch else 64
+        self.headers = VRAM_HEADERS | VI_DEBUG if self.fetch else VI_DEBUG
+        self.builtins = FETCH_BUILTINS if self.fetch else BUILTINS
+        self.loops = {}
+        self.trips = {}
+        self.dither_depth = 0
+        self.outcomes = {}
         source = path.read_bytes()
-        header = path.with_name('vi_debug.h').read_bytes()
-        require(sha256(header).hexdigest() == '03e9acde344bb660230411f3024bc24894e4645f5902133884a6b43142b6c86b',
-                'Unreviewed VI debug header')
-        # DEBUG_ENABLE is off: this header defines only unused no-op macros.
-        include = b'#include "vi_debug.h"'
-        require(source.count(include) == 1 and b'GENERIC_MESSAGE' not in source, 'Unmapped VI debug code')
-        # Map both FETCH_BUG sections without changing source line numbers.
-        lines = source.replace(include, b'').splitlines(keepends=True)
+        require(b'GENERIC_MESSAGE' not in source, 'Unmapped VI debug code')
+        # Compile the original with the actual macro; for probes select the
+        # same sections without moving source locations.
+        lines = source.splitlines(keepends=True)
         guarded = False
         guards = 0
         for i, line in enumerate(lines):
             if line.strip() == b'#if defined(FETCH_BUG) && FETCH_BUG':
-                require(not guarded, 'Nested divot guard')
+                require(not guarded, 'Nested VI guard')
                 guarded = True
                 guards += 1
             elif guarded and line.strip() == b'#endif':
@@ -347,46 +395,84 @@ class DivotFilter(Shader):
             elif not guarded:
                 continue
             else:
-                require(not line.lstrip().startswith(b'#'), 'Unknown divot directive')
+                require(not line.lstrip().startswith(b'#'), 'Unknown VI directive')
                 if dual:
                     continue
             lines[i] = b'\n'
-        require(not guarded and guards == 2, 'Incomplete divot guard mapping')
-        super().__init__(b''.join(lines), 'frag', False)
-        self.source = source
-        self.original = source.replace(include, header)
+        require(not guarded and guards == (9 if self.fetch else 2), 'Incomplete VI guard mapping')
+        super().__init__(b''.join(lines), 'frag', False, path.parent, original=source)
         if dual:
             self.original = self.original.replace(b'#version 450', b'#version 450\n#define FETCH_BUG 1', 1)
-        self.trace = struct.Struct('<256I')  # four pixels, 64 counters each
+        if self.fetch:
+            require(len(self.loops) == 2 and len(self.outcomes) == 3, 'Incomplete VI fetch control flow')
+        self.trace = struct.Struct(f'<{self.invocations * self.stride}I')
 
-    def probe(self, bit):
-        self.output.append(f'atomicAdd(m64Probe[64u * ({self.index}) + {bit.bit_length() - 1}u], 1u);')
+    def statement(self):
+        text = self.peek()
+        if self.fetch and text.startswith('for '):
+            require(self.dither_depth < 2, 'Unexpected dither loop nesting')
+            variable, bound = ('x', 1) if self.dither_depth else ('y', 0)
+            self.dither_depth += 1
+            init, action = self.loop(variable, -1, f'{variable} <= {bound}')
+            self.dither_depth -= 1
+            self.trips[init] = bound + 2
+            return init, action
+        if self.dither_depth:
+            require(not re.search(r'\breturn\b|\+\+|--|^[xy]\s*[+*&]?=', text), 'Unmapped dither loop control')
+        bit, action = super().statement()
+        if self.fetch and text in ('if (candidate.a == 7u)', 'if (mid_pixel.a != 7u)', 'if (DITHER_ENABLE)'):
+            require(text not in self.outcomes, 'Ambiguous VI filter branch')
+            self.outcomes[text] = tuple(edge for edge, _ in action)
+        return bit, action
+
+    def validate_fetch(self, name, expected, words):
+        for lane in range(self.invocations):
+            start = lane * self.stride
+            partial = expected[4 * lane + 3] != 7
+            dither = name.endswith('-dither')
+            # Each partially covered pixel has five full neighbors. In the
+            # second attachment the horizontal repeats add one, then two.
+            full = (5 + (lane + 1 if self.dual else 0)) if partial else 0
+            visits = (8 if self.dual else 6) if partial else 0
+            for condition, counts in (
+                ('if (candidate.a == 7u)', (full, visits - full)),
+                ('if (mid_pixel.a != 7u)', (partial, not partial)),
+                ('if (DITHER_ENABLE)', (not partial and dither, not partial and not dither)),
+            ):
+                actual = tuple(words[start + bit.bit_length() - 1] for bit in self.outcomes[condition])
+                require(actual == counts, f'{name}: wrong VI fetch path in lane {lane}: {condition}')
 
     def metrics(self, words):
-        require(len(words) == 256, 'Missing divot fragments')
+        require(len(words) == (2 if self.fetch else 1) * self.invocations * self.stride, 'Missing VI fragments')
         totals = defaultdict(int)
-        for start in range(0, len(words), 64):
-            counts = {1 << i: n for i, n in enumerate(words[start:start + 64])}
+        for start in range(0, len(words), self.stride):
+            counts = {1 << i: n for i, n in enumerate(words[start:start + self.stride])}
             calls = defaultdict(int, main=1)
 
             def walk(body, count):
                 for index, (bit, action) in enumerate(body):
-                    require(counts[bit] == count, 'Inconsistent divot statement count')
-                    if action == 'return':
-                        require(index == len(body) - 1, 'Unsupported nonterminal divot return')
+                    require(counts[bit] == count, f'Inconsistent {self.kind} statement count')
+                    if bit in self.loops:
+                        test, yes, no, step, child = self.loops[bit]
+                        visits = count * self.trips[bit]
+                        require([counts[b] for b in (test, yes, no, step)] == [visits + count, visits, count, visits],
+                                'Inconsistent dither loop counters')
+                        walk(child, visits)
+                    elif action == 'return':
+                        require(index == len(body) - 1, 'Unsupported nonterminal VI return')
                     elif isinstance(action, str):
                         calls[action] += count
                     elif action:
-                        require(sum(counts[b] for b, _ in action) == count, 'Missing divot branch outcome')
+                        require(sum(counts[b] for b, _ in action) == count, 'Missing VI branch outcome')
                         for edge, child in action:
                             walk(child, counts[edge])
 
             # Calls only reach earlier declarations; validate repeated helper
             # entries against actual call-site counts, not a set of hit bits.
             for name, (entry, body) in reversed(self.functions.items()):
-                require(counts[entry] == calls[name], 'Inconsistent divot call count')
+                require(counts[entry] == calls[name], f'Inconsistent {self.kind} call count')
                 walk(body, calls[name])
-            require(not any(words[start + len(self.points):start + 64]), 'Unknown divot counters')
+            require(not any(words[start + len(self.points):start + self.stride]), 'Unknown VI counters')
             for bit, value in counts.items():
                 totals[bit] += value
         return counted_metrics(self.points, totals)
@@ -406,6 +492,7 @@ def counted_metrics(points, totals):
 
 class UpscaleDomain(Shader):
     upscale = True
+    builtins = UPSCALE_BUILTINS
     stride = 96
 
     def __init__(self, path):
@@ -421,12 +508,6 @@ class UpscaleDomain(Shader):
         require(len(self.cases) == 3 and len(self.loops) == (3 if self.pre else 0), 'Incomplete upscale control flow')
         self.invocations = 8
         self.trace = struct.Struct(f'<{self.invocations * self.stride}I')
-
-    def counter(self, bit):
-        return f'atomicAdd(m64Probe[{self.stride}u * {self.index} + {bit.bit_length() - 1}u], 1u)'
-
-    def probe(self, bit):
-        self.output.append(self.counter(bit) + ';')
 
     def statement(self):
         text = self.peek()
@@ -458,24 +539,10 @@ class UpscaleDomain(Shader):
             return switch, self.cases
 
         if text == 'for (int i = 0; i < NUM_SAMPLES; i++)':
-            init = self.site('statements', 'init', 'int i = 0')
-            test = self.site('statements', 'test', 'i < NUM_SAMPLES')
-            yes = self.site('branches', 'true', 'i < NUM_SAMPLES')
-            no = self.site('branches', 'false', 'i < NUM_SAMPLES')
-            step = self.site('statements', 'step', 'i++')
-            self.take()
-            # Preserve control flow and scope; the comma operator evaluates
-            # the probe before the original initializer, condition or step.
-            self.output.append(f'for (int i = ({self.counter(init)}, 0); '
-                               f'({self.counter(test)}, i < NUM_SAMPLES); ({self.counter(step)}, i++))')
-            require(self.peek() == '{', 'Missing sample loop body')
             self.in_loop = True
-            _, body = self.arm(yes)
+            loop = self.loop('i', 0, 'i < NUM_SAMPLES')
             self.in_loop = False
-            # The only exit from this restricted loop is the false edge.
-            self.probe(no)
-            self.loops[init] = test, yes, no, step, body
-            return init, None
+            return loop
 
         bit, action = super().statement()
         if isinstance(action, tuple):
@@ -549,8 +616,8 @@ def cases(root, paths, variant):
         for path, stage in zip(names, stages, strict=True):
             if path not in mapped:
                 src = root / path
-                if src.name == 'vi_divot.frag':
-                    mapped[path] = DivotFilter(src, variant == 'vulkan-vi-fetch-bug')
+                if src.name in ('vi_divot.frag', 'vi_fetch.frag'):
+                    mapped[path] = ViFilter(src, variant == 'vulkan-vi-fetch-bug')
                 elif variant == 'vulkan-upscale':
                     mapped[path] = UpscaleDomain(src)
                 else:
@@ -626,6 +693,8 @@ def normalize(root: Path, out: Path, paths: list[str], variant: str) -> dict:
                 shader.validate_scanout(name, expected, words)
             if shader.upscale:
                 shader.validate_dispatch(name, words)
+            if shader.fetch:
+                shader.validate_fetch(name, expected, words)
             traces[path, shader].extend(words)
             offset += shader.trace.size
     require(set(out.glob('*.bin')) == files, 'Unexpected shader readback')

@@ -12,6 +12,18 @@ sys.path.insert(0, str(ROOT / 'tools/coverage'))
 import shader
 
 
+def fetch_control(source):
+    # All fragments must take the false arm, leaving both the write and the
+    # uncalled helper uncovered, even with repeated calls to adjacent helpers.
+    return source.replace('void main()', '''void unused()
+{
+    uint untouched = 1u;
+}
+void main()''').replace('pix = ivec2(', '''if (gl_FragCoord.y < 0.0)
+        FragColor = uvec4(0);
+    pix = ivec2(''')
+
+
 class Controls(unittest.TestCase):
     def test_missing_sites_and_bad_readback(self):
         for variant, name, condition in (
@@ -148,6 +160,92 @@ void main()''').replace('ivec2 pix =', '''if (gl_FragCoord.x < 0.0)
                 path.write_bytes(raw)
                 with self.assertRaisesRegex(ValueError, 'Inconsistent divot call count'):
                     shader.normalize(root, out, files, variant)
+
+    def test_fetch_specialization_and_nested_loops(self):
+        for variant, name in [('vulkan-vi', 'fetch'), ('vulkan-vi-fetch-bug', 'fetch-bug')]:
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                out = root / 'out'
+                out.mkdir()
+                tests = root / shader.TEST
+                tests.parent.mkdir(parents=True)
+                tests.symlink_to(ROOT / shader.TEST, target_is_directory=True)
+                expected, (vert, frag) = CASES[variant][name]
+                dual = name == 'fetch-bug'
+                copied = root / frag
+                copied.parent.mkdir(parents=True)
+                headers = [str(Path(frag).with_name(h)) for h in ('small_types.h', 'vi_status.h', 'vi_debug.h')]
+                for path in (vert, *headers):
+                    (root / path).write_bytes((ROOT / path).read_bytes())
+                source = (ROOT / frag).read_text()
+                unused = source[:source.index('void main()')].count('\n') + 1
+                copied.write_text(fetch_control(source))
+                (root / 'unused.frag').write_text('#version 450\nvoid main()\n{\n}\n')
+                files = [vert, frag, *headers, 'unused.frag']
+                shader.collect(root, out, files, variant)
+                result = shader.normalize(root, out, files, variant)
+                for path in (*headers, 'unused.frag'):
+                    self.assertIn('unmeasured', result[path])
+                report = result[frag]
+                self.assertEqual({p[4]: p[5] for p in report['functions']}, {
+                    'fetch_color_offset': 54 if dual else 50,
+                    'check_neighbor': 32 if dual else 24, 'unused': 0, 'main': 8,
+                })
+                self.assertEqual([p[5] for p in report['branches']],
+                                 ([26, 6] if dual else [20, 4]) + [0, 8, 4, 4, 2, 2, 4, 2, 12, 4])
+                self.assertEqual([p[5] for p in report['statements'] if p[4] in ('init', 'test', 'step')],
+                                 [2, 6, 4, 4, 16, 12])
+                self.assertEqual([p[0] for p in report['lines'] if not p[5]], [unused, unused + 2, unused + 7])
+                # A complete, structurally valid trace for the same coordinate
+                # with dither disabled must not satisfy the enabled draw.
+                image = out / f'{name}-dither.probed.bin'
+                good = image.read_bytes()
+                offset = 32 + len(expected) + 12  # digest, attachments, vertex trace
+                other = (out / f'{name}.probed.bin').read_bytes()
+                image.write_bytes(good[:offset] + other[offset:])
+                with self.assertRaisesRegex(ValueError, 'wrong VI fetch path'):
+                    shader.normalize(root, out, files, variant)
+                # Remove a loop exit in the first full-coverage fragment.
+                mapped = shader.ViFilter(copied, dual)
+                inner = next(init for init, trips in mapped.trips.items() if trips == 3)
+                exit_bit = mapped.loops[inner][2]
+                bad = bytearray(good)
+                bad[offset + 4 * (2 * mapped.stride + exit_bit.bit_length() - 1)] = 0
+                image.write_bytes(bad)
+                with self.assertRaisesRegex(ValueError, 'dither loop counters'):
+                    shader.normalize(root, out, files, variant)
+                image.write_bytes(good)
+                for mode in ('original', 'probed'):
+                    binary = out / f'{name}-dither.{mode}.bin'
+                    data = binary.read_bytes()
+                    bad = bytearray(data)
+                    bad[32 + len(expected) - 2] ^= 1
+                    binary.write_bytes(bad)
+                    with self.assertRaisesRegex(ValueError, 'incorrect GPU output'):
+                        shader.normalize(root, out, files, variant)
+                    binary.write_bytes(data)
+
+    def test_fetch_unmapped_code(self):
+        _, (_, frag) = CASES['vulkan-vi']['fetch']
+        src = ROOT / frag
+        with tempfile.TemporaryDirectory() as tmp:
+            copied = Path(tmp) / src.name
+            for h in ('small_types.h', 'vi_status.h', 'vi_debug.h'):
+                copied.with_name(h).write_bytes(src.with_name(h).read_bytes())
+            text = src.read_text()
+            for edit in ('break;', 'continue;', 'if (x == 0 && y == 0)\n                    break;'):
+                copied.write_text(text.replace('ivec3 col =', edit + '\n                ivec3 col ='))
+                with self.assertRaisesRegex(ValueError, 'Unmapped expression'):
+                    shader.ViFilter(copied, False)
+            for edit in ('return;', 'x += 1;'):
+                copied.write_text(text.replace('ivec3 col =', edit + '\n                ivec3 col ='))
+                with self.assertRaisesRegex(ValueError, 'Unmapped dither loop control'):
+                    shader.ViFilter(copied, False)
+            copied.write_text(text)
+            header = copied.with_name('vi_status.h')
+            header.write_text(header.read_text() + '\nvoid unmeasured() {}\n')
+            with self.assertRaisesRegex(ValueError, 'Unreviewed GLSL include'):
+                shader.ViFilter(copied, True)
 
     def test_upscale_trace(self):
         variant = 'vulkan-upscale'

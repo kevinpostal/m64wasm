@@ -3,7 +3,7 @@
 from struct import pack, pack_into, unpack
 from unittest import TestCase
 
-from unicorn import Uc, UC_ARCH_ARM, UC_ARCH_X86, UC_HOOK_CODE, UC_MODE_ARM, UC_MODE_THUMB, UC_MODE_64
+from unicorn import Uc, UC_ARCH_ARM, UC_ARCH_X86, UC_HOOK_CODE, UC_MODE_ARM, UC_MODE_THUMB, UC_MODE_32, UC_MODE_64
 from unicorn import UC_PROT_EXEC, UC_PROT_READ, UC_PROT_WRITE
 from unicorn import arm_const as arm, x86_const as x86
 
@@ -17,16 +17,21 @@ PAGE = 4096
 check = TestCase()
 
 
-def _execute(cpu, code, pc, preserved, *, thumb=False):
+def _trace_code(cpu, code):
     check.assertLessEqual(len(code), PAGE)
     cpu.mem_map(CODE, PAGE, UC_PROT_READ | UC_PROT_EXEC)
     cpu.mem_write(CODE, code)
-    values = {reg: 0x5a5a0000 + i for i, reg in enumerate(preserved)}
-    for reg, value in values.items():
-        cpu.reg_write(reg, value)
     trace = []
     cpu.hook_add(UC_HOOK_CODE, lambda uc, addr, size, data: trace.append(addr - CODE),
                  begin=CODE, end=CODE + len(code) - 1)
+    return trace
+
+
+def _execute(cpu, code, pc, preserved, *, thumb=False):
+    trace = _trace_code(cpu, code)
+    values = {reg: 0x5a5a0000 + i for i, reg in enumerate(preserved)}
+    for reg, value in values.items():
+        cpu.reg_write(reg, value)
     cpu.emu_start(CODE | int(thumb), RETURN, count=256)
     check.assertEqual(cpu.reg_read(pc), RETURN, 'unit did not return within instruction bound')
     for reg, value in values.items():
@@ -144,7 +149,90 @@ def _dynarec(code, relocations, variant, stop):
     return trace
 
 
+def _swap(entry, code, relocations, variant):
+    inline = entry == 'co_switch'
+    if variant == 'x86-fastcall-bytes':
+        cpu = Uc(UC_ARCH_X86, UC_MODE_32)
+        width, word = 4, 'I'
+        pc, sp = x86.UC_X86_REG_EIP, x86.UC_X86_REG_ESP
+        dest, prev = x86.UC_X86_REG_ECX, x86.UC_X86_REG_EDX
+        saved = (x86.UC_X86_REG_EBP, x86.UC_X86_REG_ESI, x86.UC_X86_REG_EDI, x86.UC_X86_REG_EBX)
+        caller = (0xbad00bad, 0x81726354, 0x22334455, 0xfaeca110)
+        child = (0xdec0de01, 0x02244668, 0x0f1e2d3c, 0x01234567)
+    else:
+        cpu = Uc(UC_ARCH_X86, UC_MODE_64)
+        width, word = 8, 'Q'
+        pc, sp = x86.UC_X86_REG_RIP, x86.UC_X86_REG_RSP
+        dest, prev = x86.UC_X86_REG_RDI, x86.UC_X86_REG_RSI
+        saved = (x86.UC_X86_REG_RBP, x86.UC_X86_REG_RBX, x86.UC_X86_REG_R12,
+                 x86.UC_X86_REG_R13, x86.UC_X86_REG_R14, x86.UC_X86_REG_R15)
+        caller = (0xbad00bad01234567, 0x8172635487654321, 0x2233445599887766,
+                  0xfaeca110deadcafe, 0x9876543210fedcba, 0x765432101234abcd)
+        child = (0xdec0de0100012345, 0x02244668abcdef12, 0x0f1e2d3c4b5a6978,
+                 0x0123456789abcdef, 0x55aa55aaf0f0f0f0, 0x6655443322110000)
+
+    def words(*values):
+        return pack('<' + word * len(values), *values)
+
+    # The GNU inline switch gets its previous context from the actual
+    # RIP-relative co_active_handle references, not a second argument.
+    check.assertEqual(list(relocations.values()), ['co_active_handle'] * (2 if inline else 0))
+    if inline:
+        image = bytearray(code)
+        for offset in relocations:
+            pack_into('<i', image, offset, DATA - (CODE + offset + 4))
+        code = bytes(image)
+    trace = _trace_code(cpu, code)
+    cpu.mem_map(DATA, PAGE, UC_PROT_READ | UC_PROT_WRITE)
+    cpu.mem_map(STACK, 2 * PAGE, UC_PROT_READ | UC_PROT_WRITE)
+    parent, worker = DATA + 64, DATA + 512
+    if inline:
+        cpu.mem_write(DATA, words(parent))
+    # Saved caller has a normal return address. A new coroutine instead
+    # starts with co_create's entrypoint and crash return slot.
+    parent_sp = STACK + PAGE - 16 - width
+    worker_sp = STACK + 2 * PAGE - 2 * width
+    parent_frame = words(RETURN, 0xfeedface)
+    worker_frame = words(CALLBACK, 0xdeadbeef)
+    cpu.mem_write(parent_sp, parent_frame)
+    cpu.mem_write(worker_sp, worker_frame)
+    guard = b'\xa5' * 16
+    initial = words(worker_sp, *child)
+    cpu.mem_write(parent - 16, guard + b'\xcc' * len(initial) + guard)
+    cpu.mem_write(worker - 16, guard + initial + guard)
+
+    def switch(old, new, stack, regs, target, restored_sp, restored):
+        cpu.reg_write(dest, new)
+        cpu.reg_write(prev, 0 if inline else old)
+        cpu.reg_write(sp, stack)
+        for reg, value in zip(saved, regs, strict=True):
+            cpu.reg_write(reg, value)
+        trace.clear()
+        cpu.emu_start(CODE, target, count=64)
+        check.assertEqual(cpu.reg_read(pc), target, 'wrong coroutine continuation')
+        check.assertEqual(cpu.reg_read(sp), restored_sp + width, 'wrong restored stack')
+        check.assertEqual(tuple(cpu.reg_read(reg) for reg in saved), restored, 'callee-saved state')
+        if inline:
+            check.assertEqual(cpu.mem_read(DATA, width), words(new))
+        for handle, context in ((old, words(stack, *regs)), (new, words(restored_sp, *restored))):
+            check.assertEqual(cpu.mem_read(handle - 16, len(context) + 32), guard + context + guard)
+        check.assertEqual(cpu.mem_read(parent_sp, len(parent_frame)), parent_frame)
+        check.assertEqual(cpu.mem_read(worker_sp, len(worker_frame)), worker_frame)
+        return trace.copy()
+
+    start = switch(parent, worker, parent_sp, caller, CALLBACK, worker_sp, child)
+    # Simulate a call from the new stack, then resume the untouched
+    # parent from the handle saved by the first real switch.
+    yield_sp = STACK + 2 * PAGE - 32 - width
+    cpu.mem_write(yield_sp, words(CALLBACK + 16))
+    resume = switch(worker, parent, yield_sp, child, RETURN, parent_sp, caller)
+    check.assertEqual(cpu.mem_read(yield_sp, width), words(CALLBACK + 16))
+    return [start, resume]
+
+
 def exercise(entry, code, relocations, variant):
+    if entry in ('co_swap_function', 'co_switch'):
+        return _swap(entry, code, relocations, variant)
     if entry == 'dyna_start':
         return [_dynarec(code, relocations, variant, stop) for stop in (False, True)]
     check.assertFalse(relocations)

@@ -19,6 +19,13 @@ ARM = {'armv7-neon-elf': ('armv7-linux-gnueabihf', 'elf32-littlearm'),
        THUMB_MACHO: ('armv7-apple-ios9', 'mach-o arm'),
        THUMB: ('armv7-linux-gnueabihf', 'elf32-littlearm')}
 WINDOWS = {'win64-nasm': ('dyna_start_nasm_x64.S', 'dyna_start_nasm_x86.S'), 'win64-masm': ('dyna_start.S',)}
+# File, target, ELF symbol and its dedicated section. The AMD64 System V
+# byte array is selected by building the original translation unit as C++.
+SWAPS = {
+    'x86-fastcall-bytes': ('x86.c', 'i386-linux-gnu', 'co_swap_function', '.data.co_swap_function'),
+    'amd64-sysv-bytes': ('amd64.c', 'x86_64-linux-gnu', '_ZL16co_swap_function', '.data._ZL16co_swap_function'),
+    'amd64-sysv-inline': ('amd64.c', 'x86_64-linux-gnu', 'co_switch', '.text'),
+}
 
 
 def _llvm(name):
@@ -50,7 +57,7 @@ def _inline_listing(source, flags, directory):
     return obj
 
 
-def _arm_rows(dump):
+def _disassembly_rows(dump):
     # Compare every disassembly row, including both halfwords of wide T32.
     return re.findall(r'^[ \t]*([0-9a-f]+):[ \t]+(.+)$', dump, re.M)
 
@@ -92,6 +99,33 @@ def _symbol_rows(symbols, variant):
     return rows
 
 
+def _swap_listing(source, variant):
+    rows = source.read_text().splitlines()
+    listing = []
+    if variant == 'amd64-sysv-inline':
+        start = rows.index('__asm__(') + 1
+        for index in range(start, rows.index(');', start)):
+            # ASM_PREFIX expands to the empty string for ELF.
+            text = rows[index].removeprefix('ASM_PREFIX ').replace('" ASM_PREFIX "', '')
+            asm = ' '.join(json.loads(text).split())
+            if asm in ('.intel_syntax noprefix', '.globl co_switch', 'co_switch:', '.att_syntax'):
+                continue
+            asm = re.sub(r'0x0+([0-9a-f]+)', r'0x\1', asm)
+            listing.append([index + 1, asm.replace(' ', '')])
+        return listing
+
+    # Each initializer row encodes one instruction. Check boundaries as
+    # well as bytes against the real ELF data symbol, never the comments.
+    start, = [i for i, row in enumerate(rows) if row == 'static unsigned char co_swap_function[] = {'
+              and (variant == 'x86-fastcall-bytes' or rows[i - 1] == '#ifndef CO_USE_INLINE_ASM')]
+    for index in range(start + 1, rows.index('};', start)):
+        match = re.fullmatch(r'\s*((?:0x[0-9a-fA-F]{2},\s*)+)(?:/\*.*\*/)?\s*', rows[index])
+        if not match:
+            raise ValueError(f'Unsupported instruction bytes at {source}:{index + 1}')
+        listing.append([index + 1, ''.join(re.findall(r'0x(..)', match[1])).lower()])
+    return listing
+
+
 def _assemble(root, path, variant, directory):
     source = root / path
     obj = directory / 'unit.o'
@@ -119,6 +153,15 @@ def _assemble(root, path, variant, directory):
             listing += subprocess.check_output([_llvm('llvm-dwarfdump'), '--debug-line', annotated], text=True)
             original = subprocess.check_output([*symbol_tool, obj], text=True)
             obj = annotated
+    elif variant in SWAPS:
+        name, target, _, section = SWAPS[variant]
+        if source.name != name:
+            raise ValueError(f'Wrong libco source for {variant}: {path}')
+        language = ['-x', 'c++', '-std=gnu++98'] if variant == 'amd64-sysv-bytes' else []
+        subprocess.run([_llvm('clang'), '--target=' + target, *language, '-ffunction-sections',
+                        '-fdata-sections', '-I', source.parents[1] / 'include', '-c', source, '-o', obj], check=True)
+        listing = _swap_listing(source, variant)
+        flags = ['-D', '-j', section, '--x86-asm-syntax=intel', '--print-imm-hex']
     elif variant == 'win64-nasm':
         log = directory / 'unit.lst'
         subprocess.run(['nasm', '-f', 'win64', '-l', log, '-o', obj, path], cwd=root, check=True)
@@ -171,9 +214,67 @@ def _arm_instruction(fields, thumb, row):
     return raw, conditional
 
 
+def _decode_swap(report):
+    variant, dump, listing = report['variant'], report['dump'], report['listing']
+    name, target, symbol, section = SWAPS[variant]
+    inline = variant == 'amd64-sysv-inline'
+    fmt = 'elf32-i386' if target.startswith('i386') else 'elf64-x86-64'
+    if Path(report['path']).name != name or f'file format {fmt}\n' not in dump:
+        raise ValueError(f'Wrong libco object for {variant}')
+    kind = 'TEXT' if inline else 'DATA'
+    sizes = re.findall(r'^ +\d+ +' + re.escape(section) + r' +([\da-f]+) +0+ +' + kind + '$', dump, re.M)
+    if len(sizes) != 1 or re.findall(r'^0+ <(.+)>:$', dump, re.M) != [symbol]:
+        raise ValueError(f'Unexpected libco section or entry for {variant}')
+    size = int(sizes[0], 16)
+    symbols = _symbol_rows(report['symbols'], variant)
+    # The file-scope asm label has no ELF .size; -ffunction-sections
+    # leaves the entire .text section to it, with C bodies elsewhere.
+    expected = [symbol, 'T' if inline else 'd', '0', '0' if inline else f'{size:x}']
+    if not size or [row for row in symbols if row[0] == symbol] != [expected]:
+        raise ValueError(f'Missing or inconsistent libco symbol {symbol}')
+
+    code = bytearray()
+    lines, relocations = {}, {}
+    expected_relocations = set()
+    for addr, text in _disassembly_rows(dump):
+        pc = int(addr, 16)
+        fields = text.split()
+        if fields[0] == 'R_X86_64_PC32':
+            if (fields[1:] != ['.bss.co_active_handle-0x4'] or pc + 4 != len(code)
+                    or code[pc:] != bytes(4) or pc in relocations):
+                raise ValueError(f'Invalid co_active_handle relocation: {text}')
+            relocations[pc] = 'co_active_handle'
+            continue
+        if pc != len(code) or len(lines) >= len(listing):
+            raise ValueError(f'Unmapped libco instruction: {text}')
+        line, source = listing[len(lines)]
+        while fields and re.fullmatch('[0-9a-f]{2}', fields[0]):
+            code.append(int(fields.pop(0), 16))
+        if pc == len(code) or not fields or fields[0] not in ('mov', 'pop', 'jmp', 'ret'):
+            raise ValueError(f'Unsupported libco instruction: {text}')
+        if inline:
+            # Compare the Intel operands too, not just the instruction
+            # count. Relocated RIP displacements are zero in the object.
+            instruction = ''.join(fields).partition('#')[0].replace('qwordptr', '')
+            if source.replace('+co_active_handle', '') != instruction:
+                raise ValueError(f'Inline instruction mismatch at {name}:{line}')
+            if '+co_active_handle' in source:
+                expected_relocations.add(len(code) - 4)
+        elif code[pc:].hex() != source:
+            raise ValueError(f'Instruction bytes mismatch at {name}:{line}')
+        lines[pc] = line
+    if len(code) != size or len(lines) != len(listing):
+        raise ValueError(f'Incomplete libco instruction map for {variant}')
+    if relocations.keys() != expected_relocations:
+        raise ValueError('Missing or misplaced co_active_handle relocation')
+    return bytes(code), relocations, lines, {}, {0: 'co_switch' if inline else 'co_swap_function'}
+
+
 def _decode(report):
     """Rebuild the entire denominator before considering any execution trace."""
     variant, dump, listing = report['variant'], report['dump'], report['listing']
+    if variant in SWAPS:
+        return _decode_swap(report)
     arm = variant in ARM
     name = Path(report['path']).name
     fmt = ARM[variant][1] if arm else 'coff-x86-64'
@@ -190,7 +291,7 @@ def _decode(report):
     # location per parsed instruction; require one-to-one with disassembly.
     if arm:
         if name.endswith('.c'):
-            if not listing or _arm_rows(listing) != _arm_rows(dump):
+            if not listing or _disassembly_rows(listing) != _disassembly_rows(dump):
                 raise ValueError(f'Inline debug mapping changed the instruction stream in {name}')
             if re.findall(r'^ +name: "([^"]+)"$', listing, re.M) != [name]:
                 raise ValueError(f'Unexpected inline source table in {name}')
@@ -314,5 +415,7 @@ def normalize(root: Path, out: Path, paths: list[str], variant: str) -> dict:
         path = report['path']
         if variant != report['variant'] or sha256((root / path).read_bytes()).hexdigest() != report['sha256']:
             raise ValueError(f'Wrong variant or stale listing: {path}')
+        if variant in SWAPS and report['listing'] != _swap_listing(root / path, variant):
+            raise ValueError(f'Wrong libco source map: {path}')
         result[path] = _points(report)
     return result

@@ -59,7 +59,7 @@ jobs:
       - if: matrix.lane == 'isa'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-18 llvm-18
+          sudo apt-get install -y clang-18 llvm-18 gcc-multilib
           python3 -m pip install --require-hashes -r m64-webui/test/isa/requirements.txt
           curl -fsSLo "$RUNNER_TEMP/nasm.tar.xz" https://www.nasm.us/pub/nasm/releasebuilds/3.02/nasm-3.02.tar.xz
           echo "87336eba53b4acfe917424ab5d500d2b0054d9f5148d35c2273ccf2cfb712f0d  $RUNNER_TEMP/nasm.tar.xz" | sha256sum -c -

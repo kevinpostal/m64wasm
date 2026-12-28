@@ -14,7 +14,7 @@ ADAPTERS = {
                'pure-interpreter', 'cached-interpreter', 'cxd4-portable',
                'clang18-linux-x86-64-sse2', 'clang18-linux-i686'),
     'isa': ('armv7-neon-elf', 'armv7-neon-macho', 'armv7-thumb-neon-elf', 'armv7-thumb-neon-macho',
-            'win64-nasm', 'win64-masm'),
+            'win64-nasm', 'win64-masm', 'x86-fastcall-bytes', 'amd64-sysv-bytes', 'amd64-sysv-inline'),
     'php': ('xdebug',),
     'rust': ('llvm-branch',),
     'scripts': ('python2', 'shell'),

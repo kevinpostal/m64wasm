@@ -185,6 +185,8 @@ int main(int argc, char **argv)
     };
     VK(vkAllocateDescriptorSets(device, &allocate, sets));
     VkPushConstantRange push = {VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(float)};
+    if (draw && !strncmp(argv[1], "fetch", 5))
+        push = (VkPushConstantRange){VK_SHADER_STAGE_FRAGMENT_BIT, 0, 2 * sizeof(int32_t)};
     if (vram) push = (VkPushConstantRange){VK_SHADER_STAGE_COMPUTE_BIT, 0, 6 * sizeof(int32_t)};
     if (upscale) push = (VkPushConstantRange){VK_SHADER_STAGE_COMPUTE_BIT, 0, 3 * sizeof(uint32_t)};
     VkPipelineLayoutCreateInfo pipeline_info = {

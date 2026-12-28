@@ -50,14 +50,17 @@ void transition(struct Image img, VkImageLayout from, VkImageLayout to)
                          0, 0, NULL, 0, NULL, 1, &barrier);
 }
 
-static VkPipeline create_pipeline(VkShaderModule vert, VkShaderModule frag, VkFormat format, uint32_t outputs)
+static VkPipeline create_pipeline(VkShaderModule vert, VkShaderModule frag, VkFormat format, uint32_t outputs,
+                                  const int32_t *vi_status)
 {
+    VkSpecializationMapEntry status = {1, 0, sizeof(*vi_status)};
+    VkSpecializationInfo specialization = {1, &status, sizeof(*vi_status), vi_status};
     VkFormat formats[] = {format, format};
     VkPipelineShaderStageCreateInfo stages[] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
          .module = vert, .pName = "main"},
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-         .module = frag, .pName = "main"},
+         .module = frag, .pName = "main", .pSpecializationInfo = vi_status ? &specialization : NULL},
     };
     VkPipelineRenderingCreateInfo rendering = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = outputs,
@@ -97,9 +100,11 @@ static VkPipeline create_pipeline(VkShaderModule vert, VkShaderModule frag, VkFo
 void graphics(const char *name, const char *vert, const char *frag, int probed)
 {
     int deinterlace = !strcmp(name, "deinterlace");
-    int dual = !strcmp(name, "divot-fetch");
-    int divot = dual || !strcmp(name, "divot");
-    CHECK(divot || deinterlace || !strcmp(name, "blend"));
+    int divot = !strcmp(name, "divot") || !strcmp(name, "divot-fetch");
+    int bug = !strcmp(name, "fetch-bug") || !strcmp(name, "fetch-bug-dither");
+    int fetch = bug || !strcmp(name, "fetch") || !strcmp(name, "fetch-dither");
+    int dual = bug || !strcmp(name, "divot-fetch");
+    CHECK(fetch || divot || deinterlace || !strcmp(name, "blend"));
     const uint8_t pixels[] = {255,0,0,255, 0,255,0,128, 0,0,255,64, 255,255,255,0};
     const uint8_t cache[] = {
         10,50,90,7, 30,10,50,7, 20,30,70,7, 40,20,80,3,
@@ -107,12 +112,21 @@ void graphics(const char *name, const char *vert, const char *frag, int probed)
         11,90,19,7, 12,80,18,4, 13,70,17,7, 14,60,16,7,
         1,2,3,7, 10,20,30,7, 40,50,60,7, 4,5,6,7,
     };
+    // VI fetch reads the center 2x2 of a framebuffer with a two-pixel border.
+    // The upper pair has partial coverage, the lower pair is fully covered.
+    const uint8_t vram[6][6][4] = {
+        [1] = {[1] = {8,220,40,7}, {96,112,64,7}, {120,70,99,7}, {10,44,66,0}},
+        [2] = {{240,40,7,7}, {64,144,120,7}, {80,100,121,3}, {40,60,80,5}, {10,10,230,2}, {8,88,184,7}},
+        [3] = {[1] = {160,80,208,7}, {74,93,110,7}, {56,78,98,7}, {152,56,72,7}},
+        [4] = {[1] = {80,92,111,7}, {75,80,104,7}, {78,95,127,7}, {63,72,100,7}},
+    };
     uint32_t outputs = dual ? 2 : 1, layers = divot ? 2 : 1;
-    VkFormat format = divot ? VK_FORMAT_R8G8B8A8_UINT : VK_FORMAT_R8G8B8A8_UNORM;
-    struct Buffer upload = buffer(divot ? sizeof(cache) : sizeof(pixels)), readback = buffer(16 * outputs);
-    struct Buffer vertices = buffer(3 * sizeof(uint32_t)), fragments = buffer(4 * (divot ? 64 : 1) * sizeof(uint32_t));
-    memcpy(upload.words, divot ? cache : pixels, upload.size);
-    const VkExtent3D extent = {2, 2, 1}, source = {divot ? 4 : 2, 2, 1};
+    VkFormat format = divot || fetch ? VK_FORMAT_R8G8B8A8_UINT : VK_FORMAT_R8G8B8A8_UNORM;
+    struct Buffer upload = buffer(fetch ? sizeof(vram) : divot ? sizeof(cache) : sizeof(pixels));
+    struct Buffer readback = buffer(16 * outputs), vertices = buffer(3 * sizeof(uint32_t));
+    struct Buffer fragments = buffer(4 * (fetch ? 96 : divot ? 64 : 1) * sizeof(uint32_t));
+    memcpy(upload.words, fetch ? (const void *)vram : divot ? cache : pixels, upload.size);
+    const VkExtent3D extent = {2, 2, 1}, source = {fetch ? 6 : divot ? 4 : 2, fetch ? 6 : 2, 1};
     struct Image input = create_image(format, source, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, layers);
     struct Image output[2];
     VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers}, .imageExtent = source};
@@ -129,12 +143,21 @@ void graphics(const char *name, const char *vert, const char *frag, int probed)
         float offset = 0.5f; // Advance one texel vertically; clamp the second row.
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(offset), &offset);
     }
+    // Match VideoInterface::aa_fetch_stage: specialization ID 1 selects VI
+    // meta-AA (bit 17) and the optional dither filter (bit 16).
+    int32_t vi_status = 1 << 17;
+    if (fetch) {
+        const int32_t offset[] = {2, 2};
+        vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(offset), offset);
+        if (strstr(name, "-dither"))
+            vi_status |= 1 << 16;
+    }
     bind_image(input.view, sampler);
     bind_buffer(0, 3, vertices);
     bind_buffer(0, 4, fragments);
     bind_sets(VK_PIPELINE_BIND_POINT_GRAPHICS);
     VkShaderModule vs = module(vert), fs = module(frag);
-    VkPipeline pipeline = create_pipeline(vs, fs, format, outputs);
+    VkPipeline pipeline = create_pipeline(vs, fs, format, outputs, fetch ? &vi_status : NULL);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     VkRenderingAttachmentInfo target[2];
     for (unsigned i = 0; i < outputs; ++i) {
