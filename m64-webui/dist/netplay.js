@@ -81,7 +81,7 @@ class N64Netplay {
         this.roomListServerUrl = '';
         this.roomListRequestTimer = null;
         this.roomRefreshTimer = null;
-        this.panelVisible = true;
+        this.panelVisible = false;
         this.availableRooms = new Map();
         this.pendingRoomJoin = null;
         this.joinProgressActive = false;
@@ -121,6 +121,10 @@ class N64Netplay {
         this.stats = this.newStats();
         this.bindPanel();
         this.updatePanel();
+        if (/^#\/invite(?:\/|$)/.test(location.hash) ||
+            ['direct', 'dedicated'].includes(
+                new URLSearchParams(location.hash.slice(1)).get('netplay')))
+            this.inviteHash = location.hash;
         if (typeof N64ServerlessNetplayTransport !== 'undefined') {
             this.incomingDirectInvite =
                 N64ServerlessNetplayTransport.parseInvite(location);
@@ -134,9 +138,15 @@ class N64Netplay {
             typeof N64DedicatedNetplayTransport !== 'undefined') {
             const dedicatedInvite =
                 N64DedicatedNetplayTransport.parseInvite(location);
-            if (dedicatedInvite)
+            if (dedicatedInvite) {
                 setTimeout(() => this.joinDedicatedInvitation(
                     dedicatedInvite), 0);
+            } else if (this.inviteHash) {
+                this.app.failLoadingStatus('Invalid invitation',
+                    'This link is incomplete or invalid.',
+                    'Ask the host for a new link or browse open rooms.');
+                this.returnToRoomsOnDismiss();
+            }
         }
     }
 
@@ -209,15 +219,64 @@ class N64Netplay {
 
     bindPanel() {
         const panel = document.getElementById('netplayPanel');
-        // Keep one shared panel docked in the application shell. Once a game
-        // starts, the same element becomes the full-screen mobile overlay.
-        document.getElementById('netplayDock').appendChild(panel);
+        // The dock lives outside the application shell, which is hidden
+        // when the emulator switches to the mobile touch layout.
+        this.dock = document.getElementById('netplayDock');
+        this.dock.hidden = true;
+        panel.style.removeProperty('display');
+        panel.setAttribute('role', 'dialog');
+        panel.setAttribute('aria-labelledby', 'netplayPanelTitle');
+        panel.setAttribute('aria-modal', 'true');
+        this.dock.addEventListener('click', (event) => {
+            if (event.target === this.dock)
+                this.hidePanel();
+        });
+        this.panelButtons = [
+            document.getElementById('focusNetplay'),
+            document.getElementById('mobileNetplayButton')
+        ];
+        this.desktopLabel = this.panelButtons[0].querySelector('.focus-label');
+        for (const button of this.panelButtons) {
+            button.setAttribute('aria-haspopup', 'dialog');
+            button.setAttribute('aria-controls', panel.id);
+            button.setAttribute('aria-expanded', 'false');
+            button.addEventListener('click', () => this.showPanel());
+        }
+        this.loadingOverlay = document.getElementById('romLoadingOverlay');
+        this.joinCancel = document.getElementById('romLoadingCancel');
+        this.loadingDismiss = document.getElementById('romLoadingDismiss');
+        this.joinCancel.addEventListener('click', () => this.cancelJoin());
+        this.loadingDismiss.addEventListener('click', () => {
+            if (this.returnToRooms) {
+                this.returnToRooms = false;
+                this.clearInvitationHash();
+                this.showPanel();
+            }
+        });
+        document.addEventListener('keydown', (event) =>
+            this.handlePanelKey(event), true);
+        for (const surface of [panel, this.loadingOverlay]) {
+            for (const eventName of ['keydown', 'keyup', 'keypress'])
+                surface.addEventListener(eventName, (event) => event.stopPropagation());
+            // Release keys held when the drawer opened, even over inputs
+            // that normally suppress the document's gameplay handlers.
+            surface.addEventListener('keyup', (event) =>
+                this.app.rivetsData.inputController?.keyUp({ key: event.key }), true);
+        }
+        document.getElementById('netplayIntro').classList.remove('sr-only');
+        const heading = document.createElement('h6');
+        heading.id = 'netplaySetupHeading';
+        panel.querySelector('.netplay-room-setup').prepend(heading);
         const settings = this.app.rivetsData.settings || {};
         const defaultUrl = this.defaultServerUrl(settings, location);
         const serverInput = document.getElementById('netplayServerUrl');
         const modeInput = document.getElementById('netplayMode');
         const delayInput = document.getElementById('netplayInputDelay');
         const roomInput = document.getElementById('netplayRoomId');
+        serverInput.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter')
+                this.refreshRooms();
+        });
         const maxPlayersInput = document.getElementById('netplayMaxPlayers');
         const roomNameInput = document.getElementById('netplayRoomName');
         const hiddenInput = document.getElementById('netplayRoomHidden');
@@ -226,6 +285,11 @@ class N64Netplay {
         const approvalInput =
             document.getElementById('netplayApprovalRequired');
         const arrowInput = document.getElementById('netplayArrowAnalog');
+        roomInput.setAttribute('aria-label', 'Room ID');
+        roomInput.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter')
+                document.getElementById('netplayJoinClient').click();
+        });
         serverInput.value = defaultUrl;
         modeInput.value =
             localStorage.getItem('n64wasm-netplay-mode') || 'dedicated';
@@ -269,13 +333,6 @@ class N64Netplay {
             this.scheduleRoomSettingsUpdate(true));
         approvalInput.addEventListener('change', () =>
             this.scheduleRoomSettingsUpdate(true));
-        for (const input of [
-            serverInput, roomInput, delayInput, maxPlayersInput,
-            roomNameInput
-        ]) {
-            for (const eventName of ['keydown', 'keyup', 'keypress'])
-                input.addEventListener(eventName, (event) => event.stopPropagation());
-        }
         document.getElementById('netplayRefreshRooms').addEventListener(
             'click', () => this.refreshRooms());
         document.getElementById('netplayFindMatch').addEventListener(
@@ -296,8 +353,6 @@ class N64Netplay {
             'click', () => this.showLeaveConfirmation());
         document.getElementById('netplayClosePanel').addEventListener(
             'click', () => this.hidePanel());
-        document.getElementById('mobileNetplayButton').addEventListener(
-            'click', () => this.showPanel());
         document.getElementById('netplayRoomList').addEventListener(
             'click', (event) => {
                 const button = event.target.closest('[data-netplay-room]');
@@ -366,10 +421,7 @@ class N64Netplay {
                 else
                     this.renderPlayerRoster();
             });
-        panel.style.display = 'block';
         this.setMode(modeInput.value, true);
-        if (this.mode === 'dedicated')
-            setTimeout(() => this.refreshRooms(), 0);
     }
 
     setMode(mode, initial) {
@@ -387,20 +439,12 @@ class N64Netplay {
             next === 'dedicated' ? 'block' : 'none';
         document.getElementById('netplayServerlessControls').style.display =
             next === 'serverless' ? 'block' : 'none';
-        this.setText('netplayIntro', next === 'dedicated' ?
-            'Browse public rooms or connect through a dedicated netplay server.' :
-            'Host an encrypted peer-to-peer game and share its private invitation link.');
         if (next === 'dedicated') {
             if (!initial)
                 this.refreshRooms();
         } else {
             this.pendingDedicatedInvite = null;
-            clearTimeout(this.roomRefreshTimer);
-            if (this.roomListSocket) {
-                this.roomListSocket.onclose = null;
-                this.roomListSocket.close();
-                this.roomListSocket = null;
-            }
+            this.closeRoomBrowser();
         }
         this.updatePanel(false, true);
         return true;
@@ -517,11 +561,14 @@ class N64Netplay {
         if (this.leaveConfirmationArmed && !button.disabled) {
             this.hideLeaveConfirmation();
             this.disconnect(true);
+            if (this.panelVisible)
+                document.getElementById('netplayClosePanel').focus();
             return;
         }
         if (this.leaveConfirmationArmed)
             return;
         this.leaveConfirmationArmed = true;
+        const hadFocus = document.activeElement === button;
         button.classList.add('netplay-leave-armed');
         button.disabled = true;
         button.title = 'Click again to leave the game';
@@ -531,6 +578,8 @@ class N64Netplay {
             icon.textContent = 'priority_high';
         this.leaveConfirmationReadyTimer = setTimeout(() => {
             button.disabled = false;
+            if (hadFocus && document.activeElement === document.body)
+                button.focus();
             this.leaveConfirmationReadyTimer = null;
         }, 650);
         this.leaveConfirmationExpiryTimer = setTimeout(() =>
@@ -576,13 +625,44 @@ class N64Netplay {
         this.setText('netplayDirectStatus', message);
     }
 
+    // The emulator owns an in-progress ROM boot. Only offer cancellation
+    // before that handoff or once boot has returned control to netplay.
+    setJoinCancelable(enabled) {
+        if (!this.joinCancel)
+            return;
+        this.joinCancel.hidden = !enabled;
+        if (enabled)
+            this.joinCancel.focus({ preventScroll: true });
+    }
+
+    clearInvitationHash() {
+        // A reload after cancelling or leaving must not rejoin the same room.
+        if (this.inviteHash && location.hash === this.inviteHash)
+            history.replaceState(history.state, '', location.href.split('#')[0]);
+        this.inviteHash = '';
+    }
+
+    cancelJoin() {
+        if (!this.joinProgressActive || this.joinCancel.hidden)
+            return;
+        this.disconnect(true);
+        this.showPanel();
+    }
+
+    returnToRoomsOnDismiss() {
+        this.returnToRooms = true;
+        this.loadingDismiss?.focus({ preventScroll: true });
+    }
+
     beginJoinProgress(message, detail, progress) {
+        this.hidePanel();
         this.joinProgressActive = true;
         this.joinProgressPercent = Math.max(
             0, Math.min(100, Number(progress) || 0));
         if (this.app && typeof this.app.beginLoadingStatus === 'function')
             this.app.beginLoadingStatus(
                 'Joining match', message, detail, this.joinProgressPercent);
+        this.setJoinCancelable(true);
         this.armJoinWatchdog();
     }
 
@@ -623,6 +703,7 @@ class N64Netplay {
         if (!this.joinProgressActive)
             return;
         this.joinProgressActive = false;
+        this.setJoinCancelable(false);
         this.clearJoinWatchdog();
         this.joinProgressPercent = 100;
         if (this.app && typeof this.app.completeLoadingStatus === 'function')
@@ -633,11 +714,14 @@ class N64Netplay {
         if (!this.joinProgressActive)
             return;
         this.joinProgressActive = false;
+        this.setJoinCancelable(false);
         this.clearJoinWatchdog();
-        if (this.app && typeof this.app.failLoadingStatus === 'function')
+        if (this.app && typeof this.app.failLoadingStatus === 'function') {
             this.app.failLoadingStatus(
                 'Could not join the match', message,
                 detail || 'The join process stopped before gameplay began.');
+            this.returnToRoomsOnDismiss();
+        }
     }
 
     directTransferProgress(event) {
@@ -699,6 +783,10 @@ class N64Netplay {
             ' · ' + seconds + 's elapsed');
         if (this.joinProgressActive) {
             const progress = report.stage === 'peer_connected' ? 15 : 8;
+            // Periodic signaling heartbeats are not progress and must not
+            // extend the join timeout or replace later transfer messages.
+            if (progress <= this.joinProgressPercent)
+                return;
             this.updateJoinProgress(
                 report.stage === 'peer_connected' ?
                     'Direct connection established.' :
@@ -1157,13 +1245,22 @@ class N64Netplay {
                         this.handleDirectRomOffer(transport, offer),
                     onrom: (bytes, metadata) =>
                         this.handleDirectRom(transport, bytes, metadata),
-                    onstatus: (message) => this.setDirectStatus(message),
-                    onsignalingstatus:
-                        (report) => this.directSignalingStatus(report),
-                    ontransferprogress:
-                        (event) => this.directTransferProgress(event),
-                    onerror: (event) =>
-                        this.handleDirectBootstrapError(transport, event)
+                    onstatus: (message) => {
+                        if (joinAttempt === this.connectAttempt)
+                            this.setDirectStatus(message);
+                    },
+                    onsignalingstatus: (report) => {
+                        if (joinAttempt === this.connectAttempt)
+                            this.directSignalingStatus(report);
+                    },
+                    ontransferprogress: (event) => {
+                        if (joinAttempt === this.connectAttempt)
+                            this.directTransferProgress(event);
+                    },
+                    onerror: (event) => {
+                        if (joinAttempt === this.connectAttempt)
+                            this.handleDirectBootstrapError(transport, event);
+                    }
                 });
             if (joinAttempt !== this.connectAttempt) {
                 transport.close();
@@ -1172,20 +1269,20 @@ class N64Netplay {
             this.pendingDirectTransport = transport;
             transport.open();
         } catch (error) {
-            this.setError('Could not join the direct invitation: ' +
-                (error && error.message ? error.message : String(error)));
+            if (joinAttempt === this.connectAttempt)
+                this.setError('Could not join the direct invitation: ' +
+                    (error && error.message ? error.message : String(error)));
         } finally {
-            this.directStarting = false;
-            this.updatePanel(false, true);
+            if (joinAttempt === this.connectAttempt) {
+                this.directStarting = false;
+                this.updatePanel(false, true);
+            }
         }
     }
 
     handleDirectBootstrapError(transport, event) {
-        if (transport && transport === this.pendingDirectTransport) {
-            transport.close();
-            this.pendingDirectTransport = null;
-            this.pendingDirectOffer = null;
-        }
+        if (transport !== this.pendingDirectTransport && transport !== this.transport)
+            return;
         const detail = event && event.error && event.error.message;
         this.setError(
             'Direct WebRTC connection failed because no direct path could ' +
@@ -1224,15 +1321,15 @@ class N64Netplay {
             this.setError('The direct host sent invalid game metadata.');
             return;
         }
+        if (offer.input_delay !== this.inputDelay)
+            this.captureTemporaryCompatibilitySettings();
         this.inputDelay = offer.input_delay;
         this.roomInputDelay = offer.input_delay;
         document.getElementById('netplayInputDelay').value =
             String(offer.input_delay);
-        if (!await this.ensureRoomCompatibility(offer)) {
-            transport.close();
-            this.pendingDirectTransport = null;
+        if (!await this.ensureRoomCompatibility(offer) ||
+            transport !== this.pendingDirectTransport)
             return;
-        }
         if (this.emulatorLoaded) {
             if (this.romHash === offer.rom_hash) {
                 if (this.directRomBytes &&
@@ -1257,6 +1354,8 @@ class N64Netplay {
                 offer.rom_hash + '.', 17);
         const cached = typeof this.app.getCachedRomByHash === 'function' ?
             await this.app.getCachedRomByHash(offer.rom_hash) : null;
+        if (transport !== this.pendingDirectTransport)
+            return;
         if (cached) {
             await this.loadDirectRom(transport, offer, cached.bytes, true);
             return;
@@ -1343,8 +1442,11 @@ class N64Netplay {
                 transport.updateRom(offer, bytes);
             this.pendingDirectTransport = transport;
             this.pendingDirectOffer = offer;
+            this.setJoinCancelable(false);
             await this.app.LoadEmulator(bytes);
         } catch (error) {
+            if (transport !== this.pendingDirectTransport)
+                return;
             transport.close();
             this.pendingDirectTransport = null;
             this.pendingDirectOffer = null;
@@ -1354,14 +1456,12 @@ class N64Netplay {
     }
 
     cancelPendingRomJoin() {
-        this.pendingRoomJoin = null;
-        if (this.pendingDirectTransport) {
-            this.pendingDirectTransport.close();
-            this.pendingDirectTransport = null;
-        }
-        this.pendingDirectOffer = null;
-        this.joinProgressActive = false;
-        this.clearJoinWatchdog();
+        // Called by failRomLoad immediately before the app shows its error.
+        if (!this.joinProgressActive)
+            return;
+        this.disconnect(true);
+        this.returnToRooms = true;
+        queueMicrotask(() => this.loadingDismiss.focus({ preventScroll: true }));
     }
 
     async prepareCompatibility(romBytes) {
@@ -1412,17 +1512,10 @@ class N64Netplay {
         this.saveStatus = 'local save ready';
         document.getElementById('netplayGameName').textContent =
             this.displayGameName();
-        if (this.app.mobileMode) {
-            const panel = document.getElementById('netplayPanel');
-            document.body.appendChild(panel);
-            panel.style.display = 'none';
-            panel.classList.remove('netplay-open');
-            this.panelVisible = false;
-            document.getElementById('mobileNetplayButton').style.display =
-                'block';
-        } else {
-            this.showPanel();
-        }
+        if (this.app.mobileMode)
+            document.getElementById('mobileNetplayButton').style.display = 'block';
+        if (this.joinProgressActive)
+            this.setJoinCancelable(true);
         if (!this.rafStarted) {
             this.rafStarted = true;
             requestAnimationFrame((time) => this.pump(time));
@@ -1472,23 +1565,59 @@ class N64Netplay {
     }
 
     showPanel() {
-        const panel = document.getElementById('netplayPanel');
-        panel.classList.toggle('netplay-mobile', !!this.app.mobileMode);
-        panel.style.display = 'block';
-        panel.classList.add('netplay-open');
+        if (this.panelVisible || this.joinProgressActive)
+            return;
         this.panelVisible = true;
-        if (this.mode === 'dedicated')
-            this.refreshRooms();
+        this.dock.hidden = false;
+        for (const button of this.panelButtons)
+            button.setAttribute('aria-expanded', 'true');
+        document.getElementById('netplayClosePanel').focus();
+        this.refreshRooms();
     }
 
     hidePanel() {
-        if (!this.app.mobileMode)
+        if (!this.panelVisible)
             return;
-        const panel = document.getElementById('netplayPanel');
-        panel.style.display = 'none';
-        panel.classList.remove('netplay-open');
-        panel.classList.remove('netplay-mobile');
         this.panelVisible = false;
+        this.dock.hidden = true;
+        this.hideLeaveConfirmation();
+        this.closeRoomBrowser();
+        for (const button of this.panelButtons)
+            button.setAttribute('aria-expanded', 'false');
+        this.panelButtons.find((button) => button.getClientRects().length)?.focus();
+    }
+
+    handlePanelKey(event) {
+        if (event.key !== 'Escape' && event.key !== 'Tab')
+            return;
+        const loading = this.joinProgressActive || this.returnToRooms;
+        if ((!loading && !this.panelVisible) || event.isComposing)
+            return;
+        if (event.key === 'Escape') {
+            // The inline name editor handles its own first Escape.
+            if (event.target.closest('.netplay-inline-name-editor input'))
+                return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (this.returnToRooms)
+                this.loadingDismiss.click();
+            else if (loading)
+                this.cancelJoin();
+            else
+                this.hidePanel();
+            return;
+        }
+        const container = loading ? this.loadingOverlay : this.dock;
+        const controls = Array.from(container.querySelectorAll(
+            'button:enabled, input:enabled, select:enabled, summary'
+        )).filter((control) => control.getClientRects().length);
+        const first = controls[0];
+        const last = controls[controls.length - 1];
+        if (!container.contains(event.target) ||
+            event.target === (event.shiftKey ? first : last)) {
+            event.preventDefault();
+            (event.shiftKey ? last : first).focus();
+        }
     }
 
     async sha256(bytes) {
@@ -1896,12 +2025,7 @@ class N64Netplay {
         if (!window.confirm(
             'This room uses different deterministic settings. Change ' +
             summary + ' and restart automatically?')) {
-            this.restoreTemporaryCompatibilitySettings();
-            this.joinProgressActive = false;
-            this.clearJoinWatchdog();
-            if (this.app &&
-                typeof this.app.completeLoadingStatus === 'function')
-                this.app.completeLoadingStatus();
+            this.cancelJoin();
             this.setRoomListStatus('Join cancelled; settings were not changed.');
             return false;
         }
@@ -1935,6 +2059,8 @@ class N64Netplay {
 
     renderRoomList(rooms) {
         const body = document.getElementById('netplayRoomList');
+        const focusedRoom = body.contains(document.activeElement) ?
+            document.activeElement.dataset.netplayRoom : null;
         this.availableRooms.clear();
         while (body.firstChild)
             body.removeChild(body.firstChild);
@@ -1943,8 +2069,9 @@ class N64Netplay {
             const cell = document.createElement('td');
             cell.colSpan = 4;
             cell.className = 'text-muted text-center';
-            cell.textContent =
-                'No open rooms yet. Create one or use Quick Match.';
+            cell.textContent = this.emulatorLoaded ?
+                'No open rooms yet. Create one or use Quick Match.' :
+                'No open rooms yet. Load a game to host the first one.';
             row.appendChild(cell);
             body.appendChild(row);
             return;
@@ -1960,7 +2087,7 @@ class N64Netplay {
                 String(room.room_name || ('Room_' + room.room)) +
                     '  #' + room.room,
                 String(room.game_name || this.displayGameName()),
-                room.players + ' / ' + room.max_players +
+                room.players + ' / ' + room.max_players + ' players' +
                     (room.status === 'running' ? ' · Playing' : '')
             ];
             for (const value of values) {
@@ -1999,6 +2126,7 @@ class N64Netplay {
             if (roomActionUnavailable)
                 join.setAttribute('data-netplay-unavailable', 'true');
             join.setAttribute('data-netplay-room', String(room.room));
+            join.setAttribute('aria-label', join.textContent + ': ' + values[0]);
             if (room.compatible === false && romMatches)
                 join.title =
                     'The ROM matches, but a netplay setting differs. ' +
@@ -2006,6 +2134,8 @@ class N64Netplay {
             actionCell.appendChild(join);
             row.appendChild(actionCell);
             body.appendChild(row);
+            if (focusedRoom === String(room.room))
+                join.focus({ preventScroll: true });
             if (!this.emulatorLoaded && room.rom_hash &&
                 roomActionUnavailable &&
                 typeof this.app.hasCachedRomHash === 'function') {
@@ -2017,12 +2147,33 @@ class N64Netplay {
                         !current || current.rom_hash !== romHash)
                         return;
                     join.textContent = 'Load & Join';
+                    join.setAttribute('aria-label', join.textContent + ': ' + values[0]);
                     join.className = 'btn btn-sm btn-success';
                     join.disabled = false;
                     join.removeAttribute('data-netplay-unavailable');
                 });
             }
         }
+    }
+
+    closeRoomBrowser() {
+        clearTimeout(this.roomRefreshTimer);
+        clearTimeout(this.roomListRequestTimer);
+        const socket = this.roomListSocket;
+        if (!socket)
+            return;
+        this.roomListSocket = null;
+        socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null;
+        socket.close();
+    }
+
+    roomLookupFailed(message) {
+        if (this.pendingDedicatedInvite) {
+            this.setError(message);
+            return;
+        }
+        this.setRoomListStatus(message);
+        this.scheduleRoomRefresh();
     }
 
     scheduleRoomRefresh() {
@@ -2036,14 +2187,16 @@ class N64Netplay {
     }
 
     refreshRooms() {
-        if (this.mode !== 'dedicated')
+        if (this.mode !== 'dedicated' || this.transport ||
+            (!this.panelVisible && !this.pendingDedicatedInvite))
             return;
         const serverEndpoint =
             document.getElementById('netplayServerUrl').value.trim();
         const serverUrl = N64DedicatedNetplayTransport.normalizeServerUrl(
             serverEndpoint);
         if (!serverUrl) {
-            this.setRoomListStatus('Enter a valid secure server endpoint.');
+            this.closeRoomBrowser();
+            this.roomLookupFailed('Enter a valid secure server endpoint.');
             return;
         }
         this.setRoomListStatus('Refreshing…');
@@ -2064,10 +2217,8 @@ class N64Netplay {
                 request.match_key = this.matchmakingKey();
             clearTimeout(this.roomListRequestTimer);
             this.roomListRequestTimer = setTimeout(() => {
-                if (this.roomListSocket === socket) {
-                    this.setRoomListStatus('Room list request timed out.');
-                    this.scheduleRoomRefresh();
-                }
+                if (this.roomListSocket === socket)
+                    this.roomLookupFailed('Room list request timed out.');
             }, 5000);
             socket.send(JSON.stringify(request));
         };
@@ -2076,18 +2227,13 @@ class N64Netplay {
                 sendRequest(this.roomListSocket);
             return;
         }
-        if (this.roomListSocket) {
-            this.roomListSocket.onclose = null;
-            this.roomListSocket.close();
-            this.roomListSocket = null;
-        }
+        this.closeRoomBrowser();
         let socket;
         try {
             socket = new N64DedicatedNetplayTransport(serverUrl);
         } catch (error) {
-            this.setRoomListStatus(
+            this.roomLookupFailed(
                 'Could not contact dedicated server: ' + error.message);
-            this.scheduleRoomRefresh();
             return;
         }
         this.roomListSocket = socket;
@@ -2100,9 +2246,8 @@ class N64Netplay {
             try {
                 message = JSON.parse(event.data);
             } catch (error) {
-                this.setRoomListStatus(
+                this.roomLookupFailed(
                     'Dedicated server returned an invalid room list.');
-                this.scheduleRoomRefresh();
                 return;
             }
             if (message.type === 'room_list' && Array.isArray(message.rooms)) {
@@ -2119,20 +2264,20 @@ class N64Netplay {
                 this.acceptDedicatedInvitationRooms(serverUrl, [message]);
                 this.scheduleRoomRefresh();
             } else if (message.type === 'error') {
-                this.setRoomListStatus(message.message || 'Room list failed.');
-                this.pendingDedicatedInvite = null;
-                this.scheduleRoomRefresh();
+                this.roomLookupFailed(message.message || 'Room list failed.');
             }
         };
         socket.onerror = () =>
-            this.setRoomListStatus(
-                'Could not reach the dedicated netplay server.');
+            this.roomLookupFailed('Could not reach the dedicated netplay server.');
         socket.onclose = () => {
             clearTimeout(this.roomListRequestTimer);
             this.roomListRequestTimer = null;
             if (this.roomListSocket === socket)
                 this.roomListSocket = null;
-            this.scheduleRoomRefresh();
+            if (this.pendingDedicatedInvite)
+                this.setError('The server closed the connection before finding the room.');
+            else
+                this.scheduleRoomRefresh();
         };
     }
 
@@ -2141,6 +2286,7 @@ class N64Netplay {
         if (!invite || serverUrl !== invite.serverUrl)
             return;
         this.pendingDedicatedInvite = null;
+        this.closeRoomBrowser();
         const room = rooms.find((candidate) =>
             candidate && candidate.room === invite.room);
         if (!room) {
@@ -2196,108 +2342,93 @@ class N64Netplay {
             return;
         }
 
-        this.pendingRoomJoin = room;
         const catalogRom = this.catalogRomForRoom(room);
-        if (room.rom_hash) {
-            if (!this.app.beginRomLoad(
-                'Looking for ' + (room.game_name || 'the room ROM') + '…')) {
-                this.pendingRoomJoin = null;
+        if (!room.rom_hash && !catalogRom) {
+            this.setError('Room #' + room.room + ' uses ' +
+                (room.game_name || 'a custom ROM') +
+                ', but the relay does not have a temporary copy. Ask the host ' +
+                'to load the ROM again, or browse to the exact same ROM file on ' +
+                'this device.');
+            return;
+        }
+        if (!this.app.beginRomLoad(
+            'Looking for ' + (room.game_name || 'the room ROM') + '…')) {
+            this.setError('Another ROM load is already in progress.');
+            return;
+        }
+        this.pendingRoomJoin = room;
+        try {
+            let cached = room.rom_hash && this.app.getCachedRomByHash ?
+                await this.app.getCachedRomByHash(room.rom_hash) : null;
+            if (joinAttempt !== this.connectAttempt)
                 return;
-            }
-            try {
-                const cached =
-                    typeof this.app.getCachedRomByHash === 'function' ?
-                        await this.app.getCachedRomByHash(room.rom_hash) :
-                        null;
+            // Keep catalog and relay downloads under the same abort signal.
+            // The ordinary catalog loader starts the emulator unconditionally.
+            const relay = room.rom_hash && room.rom_available;
+            const catalog = !cached && !relay && catalogRom;
+            if (catalog) {
+                cached = await this.app.getCachedRomBySourceUrl(catalog.url);
                 if (joinAttempt !== this.connectAttempt)
                     return;
-                if (cached) {
-                    this.updateJoinProgress(
-                        'Found the ROM on this device.',
-                        this.formatBytes(cached.bytes.byteLength) +
-                            ' loaded from persistent browser storage.', 55);
-                    this.app.rom_name = cached.fileName ||
-                        String(room.game_name || 'netplay-game') + '.z64';
-                    this.app.rom_display_name = cached.displayName ||
-                        String(room.game_name || 'Netplay game');
-                    this.app.romSource = 'browser-cache';
-                    this.app.romSourceUrl = cached.sourceUrl || '';
-                    this.app.romShareable = !!cached.shareable;
-                    await this.app.LoadEmulator(cached.bytes);
+            }
+            let bytes;
+            if (cached) {
+                bytes = cached.bytes;
+                this.updateJoinProgress(
+                    'Found the ROM on this device.',
+                    this.formatBytes(bytes.byteLength) +
+                        ' loaded from persistent browser storage.', 55);
+            } else if (relay || catalog) {
+                const url = relay ? this.romCacheUrl(room.rom_hash) :
+                    this.app.absoluteRomUrl(catalog.url);
+                bytes = await this.downloadJoinRom(url, room.game_name);
+                if (joinAttempt !== this.connectAttempt)
                     return;
-                }
-                if (room.rom_available) {
-                    const romUrl = this.romCacheUrl(room.rom_hash);
-                    this.updateJoinProgress(
-                        'Requesting the shared ROM…',
-                        'Fetching it from ' + new URL(romUrl).host + '.', 18);
-                    let response;
-                    try {
-                        response = await fetch(romUrl);
-                    } catch (error) {
-                        throw new Error(
-                            'Could not reach the ROM endpoint at ' +
-                            new URL(romUrl).origin + ': ' +
-                            (error && error.message ? error.message :
-                                String(error)));
-                    }
-                    if (joinAttempt !== this.connectAttempt)
-                        return;
-                    if (!response.ok) {
-                        let detail = response.statusText;
-                        try {
-                            detail =
-                                (await response.json()).error || detail;
-                        } catch (error) {
-                            // Keep the HTTP status text.
-                        }
-                        throw new Error(
-                            'ROM endpoint returned HTTP ' + response.status +
-                            (detail ? ' (' + detail + ')' : '') + '.');
-                    }
-                    const bytes = await this.readRomDownload(
-                        response, room.game_name || 'shared ROM');
-                    if (joinAttempt !== this.connectAttempt)
-                        return;
-                    this.app.rom_name =
-                        String(room.game_name || 'netplay-game') + '.z64';
-                    this.app.rom_display_name =
-                        String(room.game_name || 'Netplay game');
-                    this.app.romSource = 'netplay-cache';
-                    this.app.romSourceUrl = '';
-                    this.app.romShareable = true;
-                    await this.app.LoadEmulator(bytes);
-                    return;
-                }
-                if (catalogRom) {
-                    if (!this.app.loadRomFromUrl(
-                        catalogRom.url, catalogRom.title, 'catalog', true))
-                        this.pendingRoomJoin = null;
-                    return;
-                }
+                this.joinDownload = null;
+            } else {
                 throw new Error(
                     'This ROM is not cached on this device or the relay.');
-            } catch (error) {
-                this.pendingRoomJoin = null;
-                this.app.failRomLoad(
-                    'Could not load the room\'s ROM: ' +
-                    error.message);
             }
-            return;
+            this.app.rom_name = catalog ? this.app.extractRomName(catalog.url) :
+                cached?.fileName || String(room.game_name || 'netplay-game') + '.z64';
+            this.app.rom_display_name = catalog?.title || cached?.displayName ||
+                String(room.game_name || 'Netplay game');
+            this.app.romSource = catalog ? (cached ? 'catalog-cache' : 'catalog') :
+                (cached ? 'browser-cache' : 'netplay-cache');
+            this.app.romSourceUrl = catalog ? this.app.absoluteRomUrl(catalog.url) :
+                cached?.sourceUrl || '';
+            this.app.romShareable = !catalog && (!cached || !!cached.shareable);
+            this.setJoinCancelable(false);
+            await this.app.LoadEmulator(bytes);
+        } catch (error) {
+            if (joinAttempt === this.connectAttempt)
+                this.app.failRomLoad('Could not load the room’s ROM: ' +
+                    error.message);
         }
-        if (catalogRom) {
-            if (!this.app.loadRomFromUrl(
-                catalogRom.url, catalogRom.title, 'catalog'))
-                this.pendingRoomJoin = null;
-            return;
+    }
+
+    async downloadJoinRom(url, gameName) {
+        this.updateJoinProgress('Requesting the shared ROM…',
+            'Fetching it from ' + new URL(url).host + '.', 18);
+        this.joinDownload = new AbortController();
+        let response;
+        try {
+            response = await fetch(url, { signal: this.joinDownload.signal });
+        } catch (error) {
+            throw new Error('Could not reach the ROM endpoint at ' +
+                new URL(url).origin + ': ' + error.message);
         }
-        this.pendingRoomJoin = null;
-        this.setError(
-            'Room #' + room.room + ' uses ' +
-            (room.game_name || 'a custom ROM') +
-            ', but the relay does not have a temporary copy. Ask the host ' +
-            'to load the ROM again, or browse to the exact same ROM file on ' +
-            'this device.');
+        if (!response.ok) {
+            let detail = response.statusText;
+            try {
+                detail = (await response.json()).error || detail;
+            } catch (error) {
+                // Keep the HTTP status text.
+            }
+            throw new Error('ROM endpoint returned HTTP ' + response.status +
+                (detail ? ' (' + detail + ')' : '') + '.');
+        }
+        return this.readRomDownload(response, gameName || 'shared ROM');
     }
 
     resetSession() {
@@ -2347,6 +2478,7 @@ class N64Netplay {
             return;
         Module._netplay_set_enabled(next ? 1 : 0);
         this.netplayEnabled = next;
+        this.app?.syncSoloPlayback?.();
         if (next) {
             Module._netplay_refresh_state_hash();
             this.saveMemoryHash =
@@ -2445,6 +2577,10 @@ class N64Netplay {
         if (this.playerNameEditActive || this.slotMenuActive ||
             container.querySelector('[data-move-player]:focus'))
             return;
+        // Quality reports rebuild the roster. Preserve keyboard focus even
+        // when an edit is saved or a pending request has been resolved.
+        const focused = container.contains(document.activeElement) ?
+            document.activeElement : null;
         while (container.firstChild)
             container.removeChild(container.firstChild);
         for (let player = 1; player <= 4; player++) {
@@ -2580,6 +2716,15 @@ class N64Netplay {
                 container.appendChild(row);
             }
         }
+        if (focused) {
+            const { joinRequest, joinApproved } = focused.dataset;
+            const control = joinRequest ?
+                container.querySelector('[data-join-request="' + joinRequest +
+                    '"][data-join-approved="' + joinApproved + '"]') :
+                container.querySelector('[data-edit-player-name]');
+            (control || document.getElementById('netplayClosePanel'))
+                .focus({ preventScroll: true });
+        }
     }
 
     async connectDedicated(desiredRole, selectedRoom) {
@@ -2679,12 +2824,7 @@ class N64Netplay {
     beginTransportSession(desiredRole, transport, room, offer) {
         this.disconnect(false, true);
         this.setNetplayEnabled(false);
-        clearTimeout(this.roomRefreshTimer);
-        if (this.roomListSocket) {
-            this.roomListSocket.onclose = null;
-            this.roomListSocket.close();
-            this.roomListSocket = null;
-        }
+        this.closeRoomBrowser();
         if (offer) {
             this.inputDelay = offer.input_delay;
             this.roomInputDelay = offer.input_delay;
@@ -2708,6 +2848,7 @@ class N64Netplay {
         this.connectInProgress = true;
         this.transportOpenHandled = false;
         this.transport = transport;
+        this.app?.syncSoloPlayback?.();
         transport.binaryType = 'arraybuffer';
         transport.onopen = () => this.onTransportOpen(transport);
         transport.onmessage = (event) =>
@@ -2788,6 +2929,7 @@ class N64Netplay {
             this.setError(
                 'The netplay connection closed before the match finished joining.' +
                 code + reason);
+            return;
         }
         this.stopQualityProbes();
         if (this.roomStatus === 'lobby')
@@ -2799,6 +2941,7 @@ class N64Netplay {
                 'netplay lobby disconnected; local play resumed');
         }
         this.transport = null;
+        this.app?.syncSoloPlayback?.();
         this.transportOpenHandled = false;
         this.restoreRoomInputDelay();
         this.updatePanel();
@@ -2810,10 +2953,19 @@ class N64Netplay {
         if (!preserveConnectAttempt) {
             this.connectAttempt++;
             this.connectInProgress = false;
+            this.directStarting = false;
             this.pendingRoomInputs = null;
+            this.pendingDedicatedInvite = null;
+            this.joinDownload?.abort();
+            this.joinDownload = null;
+            if (this.app?.romLoadInProgress &&
+                (this.pendingRoomJoin || this.pendingDirectOffer))
+                this.app.finishRomLoadControls();
+            this.closeRoomBrowser();
         }
         this.stopQualityProbes();
         if (this.transport) {
+            this.transport.onmessage = null;
             this.transport.onclose = null;
             this.transport.close();
             this.transport = null;
@@ -2827,12 +2979,14 @@ class N64Netplay {
         if (resumeLocal && this.emulatorLoaded)
             this.setNetplayEnabled(false);
         if (resumeLocal) {
+            this.clearInvitationHash();
             this.clearJoinWatchdog();
             this.completeJoinProgress();
             this.restoreRoomInputDelay();
             this.pendingRoomJoin = null;
             this.role = '';
             this.player = 0;
+            this.room = null;
             this.roomPlayers = [];
             this.roomPlayerNames.clear();
             this.sessionPlayers = [];
@@ -2845,6 +2999,7 @@ class N64Netplay {
             this.hideLeaveConfirmation();
             this.connectionQuality.clear();
             this.renderConnectionQuality();
+            this.setRoomInvitation('', '');
             this.setState('idle');
             if (this.mode === 'dedicated')
                 this.refreshRooms();
@@ -2853,9 +3008,8 @@ class N64Netplay {
                 this.setText('netplayDirectDiagnostics',
                     'Direct connection: closed.');
             }
-            this.pendingDedicatedInvite = null;
-            this.setRoomInvitation('', '');
         }
+        this.app?.syncSoloPlayback?.();
     }
 
     sendJson(message) {
@@ -2880,7 +3034,11 @@ class N64Netplay {
             return;
         }
         if (data instanceof Blob) {
-            data.arrayBuffer().then((buffer) => this.onBinaryMessage(buffer));
+            const source = this.transport;
+            data.arrayBuffer().then((buffer) => {
+                if (source === this.transport)
+                    this.onBinaryMessage(buffer);
+            });
             return;
         }
 
@@ -3038,6 +3196,13 @@ class N64Netplay {
         else if (this.netplayEnabled)
             this.setNetplayEnabled(false);
         this.setState('lobby');
+        if (this.joinProgressActive && this.waitForFull &&
+            players.length < this.maxPlayers && this.roomStatus === 'lobby') {
+            // Joining succeeded; waiting for more players isn't a stalled
+            // connection. Let the guest see the roster and leave normally.
+            this.completeJoinProgress();
+            this.showPanel();
+        }
         this.updatePanel();
     }
 
@@ -3374,7 +3539,7 @@ class N64Netplay {
         this.missingInputPlayers = [];
         this.setState('running');
         this.completeJoinProgress();
-        if (this.app.mobileMode)
+        if (initial)
             this.hidePanel();
     }
 
@@ -4221,14 +4386,20 @@ class N64Netplay {
             'Received the host’s authoritative state…',
             this.formatBytes(buffer.byteLength) +
                 ' received; validating and restoring it now.', 96);
+        const source = this.transport;
         let packet;
         try {
             buffer = await this.decompressStatePacket(buffer);
+            if (source !== this.transport)
+                return;
             packet = this.parseStatePacket(buffer);
         } catch (error) {
-            this.setError(error.message);
+            if (source === this.transport)
+                this.setError(error.message);
             return;
         }
+        if (this.joinProgressActive)
+            this.setJoinCancelable(false);
         if (packet.kind === this.binaryInitialState) {
             this.loadInitialState(packet);
         } else if (packet.kind === this.binaryStateSync ||
@@ -4427,17 +4598,12 @@ class N64Netplay {
     setError(message) {
         console.error('netplay error:', message);
         const previousState = this.state;
-        const wasJoining = this.joinProgressActive;
-        this.failJoinProgress(message);
-        if (wasJoining) {
+        if (this.joinProgressActive) {
+            this.failJoinProgress(message);
             this.disconnect(true);
-            if (this.app && this.app.rivetsData)
-                this.app.rivetsData.lblError = 'Netplay: ' + message;
-            if (this.app && this.app.mobileMode)
-                this.showPanel();
             return;
         }
-        if (!wasJoining && previousState !== 'idle' &&
+        if (previousState !== 'idle' &&
             previousState !== 'lobby' && this.app &&
             typeof this.app.failLoadingStatus === 'function') {
             this.app.failLoadingStatus(
@@ -4445,6 +4611,8 @@ class N64Netplay {
                 'The room was in the “' + previousState +
                     '” stage. Dismiss this message after noting the reason; ' +
                     'optional diagnostics can be enabled in Settings.');
+            this.hidePanel();
+            this.returnToRoomsOnDismiss();
         }
         this.state = 'error';
         if (this.app && this.app.rivetsData)
@@ -4452,13 +4620,11 @@ class N64Netplay {
         const status = document.getElementById('netplayStatus');
         status.textContent = 'error: ' + message;
         this.updatePanel(true, true);
-        if (this.app && this.app.mobileMode)
-            this.showPanel();
     }
 
     setText(id, value) {
         const element = document.getElementById(id);
-        if (element)
+        if (element && element.textContent !== String(value))
             element.textContent = String(value);
     }
 
@@ -4487,6 +4653,9 @@ class N64Netplay {
         this.lastPanelUpdate = now;
         if (!preserveError) {
             let status = this.state;
+            if (this.state === 'idle' &&
+                (this.connectInProgress || this.directStarting))
+                status = 'Preparing room…';
             if (this.state === 'running' && this.waitingForInput) {
                 const missing = this.missingInputPlayers.length ?
                     this.missingInputPlayers.map((player) =>
@@ -4584,6 +4753,8 @@ class N64Netplay {
             busy || (inRoom && this.role !== 'host');
         document.getElementById('netplayInputDelay').disabled =
             inRoom || busy;
+        document.getElementById('netplayServerUrl').disabled = inRoom || busy;
+        document.getElementById('netplayRefreshRooms').disabled = inRoom || busy;
         for (const button of document.querySelectorAll(
             '[data-netplay-room]'))
             button.disabled = inRoom || busy ||
@@ -4612,29 +4783,47 @@ class N64Netplay {
         const roster = document.getElementById('netplayPlayerRosterView');
         roster.hidden = !inRoom;
         const roomSummary = document.getElementById('netplayRoomSummary');
-        roomSummary.hidden = !inRoom;
+        roomSummary.hidden = !inRoom && this.state === 'idle' && !busy;
         this.setText('netplayPanelTitle', inRoom ?
-            (this.roomName || 'Room') : 'Matchmaking');
+            (this.roomName || (this.mode === 'serverless' ?
+                'Direct room' : 'Room #' + this.room)) : 'Netplay');
+        this.setText('netplaySetupHeading', inRoom ? 'Room settings' : 'Host a room');
+        this.setText('netplayIntro', inRoom ? '' :
+            (this.mode === 'serverless' ?
+                (this.emulatorLoaded ? 'Share a private link to play peer to peer.' :
+                    'Load a game to host a private WebRTC room.') :
+                (this.emulatorLoaded ? '' :
+                    'Join a listed game, or load your own to host or use Quick Match.')));
         const inviteButton = document.getElementById('netplayCopyInvite');
         inviteButton.style.display = this.roomInviteUrl ? '' : 'none';
-        const mobileButton = document.getElementById('mobileNetplayButton');
-        mobileButton.classList.toggle('btn-danger', this.state === 'error');
-        mobileButton.classList.toggle('btn-success', this.state !== 'error');
-        mobileButton.textContent = this.state === 'error' ?
-            'Netplay · Error' :
-            (this.state === 'running' ?
-                'Netplay · P' + this.player :
-                (this.roomStatus === 'lobby' ?
-                    'Netplay · ' + this.roomPlayers.length + '/' +
-                        this.maxPlayers :
-                    'Netplay'));
+        let label = 'Netplay';
+        if (this.state === 'error')
+            label += ' · Error';
+        else if (this.state === 'running')
+            label += ' · P' + this.player;
+        else if (this.roomStatus === 'lobby')
+            label += ' · ' + this.roomPlayers.length + '/' + this.maxPlayers;
+        else if (this.state !== 'idle' || busy)
+            label += ' · ' + (busy ? 'Connecting' : this.state.replace(/_/g, ' '));
         if (this.pendingJoinRequests.size)
-            mobileButton.textContent += ' · ' +
-                this.pendingJoinRequests.size + ' request' +
+            label += ' · ' + this.pendingJoinRequests.size + ' request' +
                 (this.pendingJoinRequests.size === 1 ? '' : 's');
+        const roomLabel = inRoom ? label + ', ' +
+            (this.roomName || 'Room ' + this.room) + ', ' + this.state : label;
+        if (roomLabel !== this.panelLabel) {
+            this.panelLabel = roomLabel;
+            this.desktopLabel.textContent = label;
+            this.panelButtons[1].textContent = label;
+            for (const button of this.panelButtons) {
+                button.title = roomLabel;
+                button.setAttribute('aria-label', roomLabel);
+                button.classList.toggle('has-requests', this.pendingJoinRequests.size > 0);
+                button.classList.toggle('has-error', this.state === 'error');
+            }
+        }
         document.getElementById('netplayDisconnect').style.display =
-            inRoom ? '' : 'none';
-        if (!inRoom)
+            inRoom || this.netplayEnabled ? '' : 'none';
+        if (!inRoom && !this.netplayEnabled && this.leaveConfirmationArmed)
             this.hideLeaveConfirmation();
     }
 }
