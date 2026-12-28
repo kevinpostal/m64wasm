@@ -203,7 +203,12 @@ static void add_sub_conf(config_file_t *conf, char *path)
       /* Add include list */
       node->path = strdup(path);
 
-      if (head)
+      if (!node->path)
+      {
+         free(node);
+         node = NULL;
+      }
+      else if (head)
       {
          while (head->next)
             head = head->next;
@@ -678,7 +683,12 @@ bool config_get_string(config_file_t *conf, const char *key, char **str)
 
    if (entry)
    {
-      *str = strdup(entry->value);
+      char *copy = strdup(entry->value);
+
+      if (!copy)
+         return false;
+
+      *str = copy;
       return true;
    }
    return false;
@@ -753,12 +763,18 @@ void config_set_string(config_file_t *conf, const char *key, const char *val)
 
    if (entry)
    {
+      char *copy = NULL;
+
       /* Entries from an #include are read-only. */
       if (entry->readonly)
          return;
 
+      copy = strdup(val);
+      if (!copy)
+         return;
+
       free(entry->value);
-      entry->value = strdup(val);
+      entry->value = copy;
       return;
    }
 
@@ -768,8 +784,16 @@ void config_set_string(config_file_t *conf, const char *key, const char *val)
 
    entry->readonly  = false;
    entry->key       = strdup(key);
-   entry->value     = strdup(val);
+   entry->value     = entry->key ? strdup(val) : NULL;
    entry->next      = NULL;
+
+   if (!entry->key || !entry->value)
+   {
+      free(entry->key);
+      free(entry->value);
+      free(entry);
+      return;
+   }
 
    if (last)
       last->next    = entry;

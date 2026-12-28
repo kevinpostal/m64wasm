@@ -140,6 +140,7 @@ native_unit(game_controller "${si}/game_controller.c")
 target_sources(game_controller_test PRIVATE "${si}/mempak.c" "${si}/rumblepak.c" "${si}/transferpak.c"
                "${si}/../gb/gb_cart.c" "${api}/callbacks.c")
 native_unit(config_file "${src}/libretro-common/file/config_file.c")
+target_compile_options(config_file PRIVATE -include "${CMAKE_CURRENT_SOURCE_DIR}/fault_alloc.h")
 target_sources(config_file_test PRIVATE
     "${src}/libretro-common/file/file_path.c"
     "${src}/libretro-common/streams/file_stream.c"
@@ -157,8 +158,10 @@ target_sources(rhash_test PRIVATE
     "${src}/libretro-common/streams/file_stream.c"
     "${src}/libretro-common/vfs/vfs_implementation.c")
 native_unit(file_stream "${src}/libretro-common/streams/file_stream.c")
+target_compile_definitions(file_stream PRIVATE malloc=test_malloc realloc=test_realloc free=test_free)
 target_sources(file_stream_test PRIVATE
-    "${src}/libretro-common/vfs/vfs_implementation.c")
+    "${src}/libretro-common/vfs/vfs_implementation.c"
+    "${src}/libretro-common/hash/rhash.c")
 set_source_files_properties("${src}/libretro-common/vfs/vfs_implementation.c"
     PROPERTIES COMPILE_DEFINITIONS VFS_FRONTEND)
 native_unit(features_cpu "${src}/libretro-common/features/features_cpu.c")

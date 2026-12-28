@@ -1345,6 +1345,7 @@
   "m64-webui/test/native/encoding_crc32_test.c": {"class":"test","lanes":{},"evidence":"Unit or regression infrastructure: encoding_crc32_test.c"},
   "m64-webui/test/native/encoding_utf_test.c": {"class":"test","lanes":{},"evidence":"Unit or regression infrastructure: encoding_utf_test.c"},
   "m64-webui/test/native/endian_bindings.h": {"class":"test","lanes":{},"evidence":"Exports inline endianness helpers for direct native units."},
+  "m64-webui/test/native/fault_alloc.h": {"class":"test","lanes":{},"evidence":"Allocation fault injection for config units."},
   "m64-webui/test/native/features_cpu_test.c": {"class":"test","lanes":{},"evidence":"Unit or regression infrastructure: features_cpu_test.c"},
   "m64-webui/test/native/file_path_test.c": {"class":"test","lanes":{},"evidence":"Unit or regression infrastructure: file_path_test.c"},
   "m64-webui/test/native/file_stream_test.c": {"class":"test","lanes":{},"evidence":"Unit or regression infrastructure: file_stream_test.c"},

@@ -6,6 +6,144 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
+
+/* Allocation fault injection for the config_file translation unit.
+ * The build force-includes fault_alloc.h into config_file.c only, so
+ * its malloc/calloc/realloc/strdup/free calls land here. These wrappers
+ * call the real allocator, so pointers remain compatible with the real
+ * free() used by the other units in this binary (file_stream,
+ * string_list); test_free therefore tolerates pointers it did not
+ * allocate. Every test_* allocation must be released through
+ * test_free (config_file.c does so internally; this host does so for
+ * strings returned by config_get_string) so alloc_live can prove that
+ * a failed operation left nothing behind. */
+static void *alloc_registry[8192];
+static size_t alloc_live;
+static long alloc_calls;
+static long fail_at_call = -1;
+static int fail_next_malloc, fail_next_calloc, fail_next_realloc, fail_next_strdup;
+static const char *fail_strdup_text;
+/* Recording pass used to locate a specific strdup call by content:
+ * rec_second_index becomes the alloc-call index of the second strdup
+ * of rec_text (the first is extract_value's include path copy). */
+static const char *rec_text;
+static int rec_active, rec_seen;
+static long rec_second_index = -1;
+
+static void registry_add(void *memory)
+{
+    size_t i;
+    if (!memory)
+        return;
+    for (i = 0; i < alloc_live; ++i)
+        if (alloc_registry[i] == memory)
+            return;
+    assert(alloc_live < sizeof(alloc_registry) / sizeof(alloc_registry[0]));
+    alloc_registry[alloc_live++] = memory;
+}
+
+static void registry_remove(const void *memory)
+{
+    size_t i;
+    for (i = 0; i < alloc_live; ++i) {
+        if (alloc_registry[i] == memory) {
+            alloc_registry[i] = alloc_registry[--alloc_live];
+            return;
+        }
+    }
+}
+
+static int fault_hit(void)
+{
+    long call = alloc_calls++;
+    if (fail_at_call >= 0 && call == fail_at_call) {
+        fail_at_call = -1;
+        return 1;
+    }
+    return 0;
+}
+
+static void disarm_faults(void)
+{
+    fail_at_call = -1;
+    fail_next_malloc = fail_next_calloc = fail_next_realloc = fail_next_strdup = 0;
+    fail_strdup_text = NULL;
+}
+
+void *test_malloc(size_t size)
+{
+    void *memory;
+    if (fault_hit() || fail_next_malloc) {
+        fail_next_malloc = 0;
+        errno = ENOMEM;
+        return NULL;
+    }
+    memory = malloc(size);
+    registry_add(memory);
+    return memory;
+}
+
+void *test_calloc(size_t count, size_t size)
+{
+    void *memory;
+    if (fault_hit() || fail_next_calloc) {
+        fail_next_calloc = 0;
+        errno = ENOMEM;
+        return NULL;
+    }
+    memory = calloc(count, size);
+    registry_add(memory);
+    return memory;
+}
+
+void *test_realloc(void *memory, size_t size)
+{
+    void *result;
+    if (fault_hit() || fail_next_realloc) {
+        fail_next_realloc = 0;
+        errno = ENOMEM;
+        return NULL;
+    }
+    result = realloc(memory, size);
+    if (result) {
+        registry_remove(memory);
+        registry_add(result);
+    }
+    return result;
+}
+
+char *test_strdup(const char *text)
+{
+    char *copy;
+    if (!text)
+        return NULL;
+    if (rec_active && rec_text && strcmp(text, rec_text) == 0
+            && ++rec_seen == 2)
+        rec_second_index = alloc_calls;
+    if (fail_strdup_text && strcmp(text, fail_strdup_text) == 0) {
+        fail_strdup_text = NULL;
+        (void)fault_hit();
+        errno = ENOMEM;
+        return NULL;
+    }
+    if (fault_hit() || fail_next_strdup) {
+        fail_next_strdup = 0;
+        errno = ENOMEM;
+        return NULL;
+    }
+    copy = strdup(text);
+    registry_add(copy);
+    return copy;
+}
+
+void test_free(void *memory)
+{
+    if (!memory)
+        return;
+    registry_remove(memory);
+    free(memory);
+}
 
 static char base_path[1024];
 static char scratch_files[24][1024];
@@ -43,7 +181,7 @@ static void expect_string(config_file_t *conf, const char *key, const char *expe
     char *value = NULL;
     assert(config_get_string(conf, key, &value));
     assert(value && strcmp(value, expected) == 0);
-    free(value);
+    test_free(value);
 }
 
 static void expect_missing(config_file_t *conf, const char *key)
@@ -156,7 +294,7 @@ static void test_string_parsing(void)
         char *copy = NULL;
         assert(config_get_string(conf, "plain", &copy));
         copy[0] = 'X';
-        free(copy);
+        test_free(copy);
     }
     expect_string(conf, "plain", "alpha");
 
@@ -602,6 +740,288 @@ static void test_append_and_write(void)
     config_file_free(conf);
 }
 
+/* After a failed allocation the config must still be usable: a fresh
+ * set/get/unset round-trip succeeds and leaves no allocation behind. */
+static void probe_usable(config_file_t *conf)
+{
+    char *value = NULL;
+    config_set_string(conf, "probe_key", "probe_val");
+    assert(config_get_string(conf, "probe_key", &value));
+    assert(value && strcmp(value, "probe_val") == 0);
+    test_free(value);
+    config_unset(conf, "probe_key");
+    expect_missing(conf, "probe_key");
+}
+
+static void assert_all_entries_sane(config_file_t *conf)
+{
+    struct config_file_entry entry;
+    if (!config_get_entry_list_head(conf, &entry))
+        return;
+    do {
+        assert(entry.key && entry.value);
+    } while (config_get_entry_list_next(&entry));
+}
+
+/* Fail each allocation point of parsing/loading in turn. Whatever the
+ * point, construction either fails cleanly (NULL, nothing leaked) or
+ * yields a usable config (failed lines dropped); never a crash. */
+static void test_alloc_fail_construction(void)
+{
+    char main_path[1024];
+    const size_t baseline = alloc_live;
+    config_file_t *conf;
+    long n;
+    int saw_null, saw_conf;
+
+    derived_path(main_path, sizeof(main_path), "_fault.cfg");
+    write_text(main_path, "alpha = 1\nbeta = 2\n");
+
+    /* config struct malloc fails first in both constructors. */
+    fail_next_malloc = 1;
+    assert(config_file_new_from_string("alpha = 1\n") == NULL);
+    disarm_faults();
+    assert(alloc_live == baseline);
+
+    fail_next_malloc = 1;
+    assert(config_file_new(main_path) == NULL);
+    disarm_faults();
+    assert(alloc_live == baseline);
+
+    /* strdup of the file path fails: whole load fails, conf freed. */
+    fail_strdup_text = main_path;
+    assert(config_file_new(main_path) == NULL);
+    disarm_faults();
+    assert(alloc_live == baseline);
+
+    conf = config_file_new(main_path);
+    assert(conf);
+    expect_string(conf, "alpha", "1");
+    config_file_free(conf);
+    assert(alloc_live == baseline);
+
+    /* strdup of a value fails: that entry is dropped, neighbours load. */
+    fail_strdup_text = "victimvalue";
+    conf = config_file_new_from_string("bad = victimvalue\ngood = ok\n");
+    disarm_faults();
+    assert(conf);
+    expect_missing(conf, "bad");
+    expect_string(conf, "good", "ok");
+    probe_usable(conf);
+    config_file_free(conf);
+    assert(alloc_live == baseline);
+
+    /* realloc growing the key buffer fails: long-key entry is dropped,
+     * the following entry still loads. The first realloc in this unit
+     * is parse_line's key growth, so arming the kind is enough. */
+    fail_next_realloc = 1;
+    conf = config_file_new_from_string(
+        "a-very-long-key-name = v1\nafter = v2\n");
+    disarm_faults();
+    assert(conf);
+    expect_missing(conf, "a-very-long-key-name");
+    expect_string(conf, "after", "v2");
+    config_file_free(conf);
+    assert(alloc_live == baseline);
+
+    /* Every single allocation point of string parsing, in turn. This
+     * covers the conf malloc, per-entry list malloc, parse_line key
+     * malloc and value strdup failures. */
+    saw_null = saw_conf = 0;
+    for (n = 0; n < 40; ++n) {
+        alloc_calls = 0;
+        fail_at_call = n;
+        conf = config_file_new_from_string("alpha = 1\nbeta = 2\n");
+        disarm_faults();
+        if (!conf) {
+            saw_null = 1;
+        } else {
+            saw_conf = 1;
+            probe_usable(conf);
+            config_file_free(conf);
+        }
+        assert(alloc_live == baseline);
+    }
+    assert(saw_null && saw_conf);
+
+    /* Every single allocation point of file loading, in turn. Covers
+     * the conf/path allocations plus the per-line list malloc failure
+     * that aborts the load. (filestream_getline failures cannot be
+     * injected: that allocator lives in file_stream.c, a different TU
+     * this header is not applied to.) */
+    saw_null = saw_conf = 0;
+    for (n = 0; n < 40; ++n) {
+        alloc_calls = 0;
+        fail_at_call = n;
+        conf = config_file_new(main_path);
+        disarm_faults();
+        if (!conf) {
+            saw_null = 1;
+        } else {
+            saw_conf = 1;
+            probe_usable(conf);
+            config_file_free(conf);
+        }
+        assert(alloc_live == baseline);
+    }
+    assert(saw_null && saw_conf);
+}
+
+static void test_alloc_fail_include(void)
+{
+    char inc_path[1024], main_path[1024];
+    const size_t baseline = alloc_live;
+    config_file_t *conf;
+    long n;
+    int saw_null, saw_conf;
+
+    derived_path(inc_path, sizeof(inc_path), "_fault_inc.cfg");
+    derived_path(main_path, sizeof(main_path), "_fault_main.cfg");
+    write_text(inc_path, "inc_key = inc_val\n");
+    {
+        char text[2048];
+        snprintf(text, sizeof(text),
+            "main_key = m\n#include \"%s\"\nafter = a\n", inc_path);
+        write_text(main_path, text);
+    }
+
+    /* strdup of the include path in add_sub_conf fails: the include
+     * node must not be linked with a NULL path (config_file_dump
+     * would print it), while the included entries still load. Locate
+     * that call by a counting pass: the second strdup of the include
+     * path is add_sub_conf's node copy (the first is extract_value's
+     * token copy, the third is the nested load's path copy). */
+    rec_text = inc_path;
+    rec_active = 1;
+    rec_seen = 0;
+    rec_second_index = -1;
+    alloc_calls = 0;
+    conf = config_file_new(main_path);
+    rec_active = 0;
+    assert(conf);
+    expect_string(conf, "inc_key", "inc_val");
+    config_file_free(conf);
+    assert(alloc_live == baseline);
+    assert(rec_second_index >= 0);
+
+    alloc_calls = 0;
+    fail_at_call = rec_second_index;
+    conf = config_file_new(main_path);
+    disarm_faults();
+    assert(conf);
+    expect_string(conf, "inc_key", "inc_val");
+    expect_string(conf, "after", "a");
+    assert_all_entries_sane(conf);
+    {
+        FILE *file = tmpfile();
+        char *dumped;
+        assert(file);
+        config_file_dump(conf, file);
+        dumped = read_stream(file);
+        assert(strstr(dumped, "#include") == NULL);
+        assert(strstr(dumped, "(null)") == NULL);
+        free(dumped);
+        assert(fclose(file) == 0);
+    }
+    config_file_free(conf);
+    assert(alloc_live == baseline);
+
+    /* Every single allocation point of an including load, in turn.
+     * Covers the include-node malloc failure in add_sub_conf and
+     * allocation failures inside the nested load. */
+    saw_null = saw_conf = 0;
+    for (n = 0; n < 64; ++n) {
+        alloc_calls = 0;
+        fail_at_call = n;
+        conf = config_file_new(main_path);
+        disarm_faults();
+        if (!conf) {
+            saw_null = 1;
+        } else {
+            saw_conf = 1;
+            assert_all_entries_sane(conf);
+            probe_usable(conf);
+            config_file_free(conf);
+        }
+        assert(alloc_live == baseline);
+    }
+    assert(saw_null && saw_conf);
+}
+
+static void test_alloc_fail_set_and_get(void)
+{
+    char out_path[1024];
+    const size_t baseline = alloc_live;
+    config_file_t *conf;
+    static char sentinel[] = "sentinel";
+    char *value;
+
+    derived_path(out_path, sizeof(out_path), "_fault_out.cfg");
+    conf = config_file_new_from_string("keep = oldval\nother = x\n");
+    assert(conf);
+
+    /* config_get_string strdup fails: must report failure and leave
+     * the caller's pointer untouched, not return true with NULL. */
+    value = sentinel;
+    fail_strdup_text = "oldval";
+    assert(!config_get_string(conf, "keep", &value));
+    disarm_faults();
+    assert(value == sentinel);
+
+    value = NULL;
+    assert(config_get_string(conf, "keep", &value));
+    assert(value && strcmp(value, "oldval") == 0);
+    test_free(value);
+
+    /* Replacing an existing value: strdup fails, old value survives. */
+    fail_strdup_text = "newval";
+    config_set_string(conf, "keep", "newval");
+    disarm_faults();
+    expect_string(conf, "keep", "oldval");
+    assert_all_entries_sane(conf);
+
+    /* New entry: entry malloc fails, nothing is added. */
+    fail_next_malloc = 1;
+    config_set_string(conf, "addedkey", "addedval");
+    disarm_faults();
+    expect_missing(conf, "addedkey");
+    config_set_string(conf, "addedkey", "addedval");
+    expect_string(conf, "addedkey", "addedval");
+
+    /* New entry: key strdup fails, no half-built entry is linked. */
+    fail_strdup_text = "keyfailkey";
+    config_set_string(conf, "keyfailkey", "keyfailval");
+    disarm_faults();
+    expect_missing(conf, "keyfailkey");
+    assert_all_entries_sane(conf);
+    probe_usable(conf);
+
+    /* New entry: value strdup fails, the key allocation is freed and
+     * no entry with a NULL value is linked. */
+    fail_strdup_text = "valfailval";
+    config_set_string(conf, "valfailkey", "valfailval");
+    disarm_faults();
+    expect_missing(conf, "valfailkey");
+    assert_all_entries_sane(conf);
+    probe_usable(conf);
+
+    /* Write buffer calloc fails: setvbuf falls back to its own
+     * buffer; the write still succeeds with exact contents. */
+    fail_next_calloc = 1;
+    assert(config_file_write(conf, out_path));
+    disarm_faults();
+    {
+        config_file_t *reloaded = config_file_new(out_path);
+        assert(reloaded);
+        expect_string(reloaded, "keep", "oldval");
+        expect_string(reloaded, "addedkey", "addedval");
+        config_file_free(reloaded);
+    }
+
+    config_file_free(conf);
+    assert(alloc_live == baseline);
+}
+
 int main(void)
 {
     char cwd[1024];
@@ -623,6 +1043,10 @@ int main(void)
     test_file_loading();
     test_includes();
     test_append_and_write();
+    test_alloc_fail_construction();
+    test_alloc_fail_include();
+    test_alloc_fail_set_and_get();
+    assert(alloc_live == 0);
 
     cleanup_files();
     return 0;

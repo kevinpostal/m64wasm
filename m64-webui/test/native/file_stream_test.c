@@ -5,11 +5,52 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <wchar.h>
 
 #include <streams/file_stream.h>
 
 #define VFS_FRONTEND
 #include <vfs/vfs_implementation.h>
+
+/* Allocation fault injection for file_stream.c only.
+ *
+ * The build defines malloc=test_malloc, realloc=test_realloc and
+ * free=test_free for the file_stream target (not for this file and
+ * not for vfs_implementation.c), following the sinc_resampler /
+ * string_list convention. The stubs forward to the real allocator
+ * except when armed, so pointers cross freely between the units
+ * under test and this host (e.g. a getline() result freed here).
+ *
+ * malloc_fail_after is a countdown: -1 never fails, 0 fails the next
+ * test_malloc call and auto-disarms, N>0 lets N calls succeed first.
+ * The countdown lets a test fail filestream_read_file's content
+ * allocation while its internal filestream_open still succeeds. */
+static int malloc_fail_after = -1;
+static int deny_realloc;
+
+void *test_malloc(size_t size)
+{
+    if (malloc_fail_after == 0)
+    {
+        malloc_fail_after = -1;
+        return NULL;
+    }
+    if (malloc_fail_after > 0)
+        malloc_fail_after--;
+    return malloc(size);
+}
+
+void *test_realloc(void *ptr, size_t size)
+{
+    if (deny_realloc)
+        return NULL;
+    return realloc(ptr, size);
+}
+
+void test_free(void *ptr)
+{
+    free(ptr);
+}
 
 /* All paths are underneath one mkstemp-created file per test phase.
  * Sibling paths (name + suffix) are derived from it for rename checks. */
@@ -370,6 +411,14 @@ static int fail_flush(struct retro_vfs_file_handle *stream)
     return -1;
 }
 
+/* Reports failure without releasing the handle, so the caller can
+ * retry the close through the real backend afterwards. */
+static int fail_close(struct retro_vfs_file_handle *stream)
+{
+    (void)stream;
+    return -1;
+}
+
 static void install_vfs(struct retro_vfs_interface *iface, uint32_t required)
 {
     struct retro_vfs_interface_info info;
@@ -468,6 +517,218 @@ static void test_vfs_callbacks(void)
     assert(filestream_delete(path) == 0);
 }
 
+/* Fault paths that need a failing allocator or a failing VFS
+ * callback mid-operation. Runs last: test_vfs_callbacks leaves the
+ * forwarding VFS cleared, so this starts on the fallback backend. */
+static void test_fault_paths(void)
+{
+    static const char content[] = "0123456789ABCDEF\nsecond";
+    static const wchar_t snowman[] = {0x2603, 0};
+    char path[256];
+    char *got;
+    void *buf;
+    int64_t len;
+    RFILE *stream;
+
+    make_tmp(path, sizeof path);
+    assert(filestream_write_file(path, content, (int64_t)strlen(content)));
+
+    /* getline(): initial-malloc failure returns NULL without
+     * consuming input; realloc failure on the growth past 8 bytes
+     * frees the partial line and also returns NULL. Clearing the
+     * faults and rewinding reads the full line again. */
+    stream = filestream_open(path, RETRO_VFS_FILE_ACCESS_READ,
+          RETRO_VFS_FILE_ACCESS_HINT_NONE);
+    assert(stream != NULL);
+    /* gets() with len 1 runs zero iterations: p == s but c is still
+     * the initial 0 (not EOF), so it returns the empty string and
+     * consumes nothing. */
+    {
+        char one[2] = {'x', 'x'};
+        assert(filestream_gets(stream, one, 1) == one);
+        assert(one[0] == '\0');
+    }
+    malloc_fail_after = 0;
+    assert(filestream_getline(stream) == NULL);
+    assert(malloc_fail_after == -1); /* consumed exactly once */
+    deny_realloc = 1;
+    assert(filestream_getline(stream) == NULL);
+    deny_realloc = 0;
+    filestream_rewind(stream);
+    got = filestream_getline(stream);
+    assert(got != NULL && strcmp(got, "0123456789ABCDEF") == 0);
+    free(got);
+    assert(filestream_close(stream) == 0);
+
+    /* filestream_open(): a failed RFILE allocation must fail the
+     * open (closing the just-opened VFS handle), not dereference
+     * NULL -- under both the callback and fallback backends. */
+    install_vfs(&forwarding_vfs, FILESTREAM_REQUIRED_VFS_VERSION);
+    malloc_fail_after = 0;
+    assert(filestream_open(path, RETRO_VFS_FILE_ACCESS_READ,
+          RETRO_VFS_FILE_ACCESS_HINT_NONE) == NULL);
+    install_vfs(&forwarding_vfs, 0);
+    malloc_fail_after = 0;
+    assert(filestream_open(path, RETRO_VFS_FILE_ACCESS_READ,
+          RETRO_VFS_FILE_ACCESS_HINT_NONE) == NULL);
+    assert(filestream_exists(path)); /* file itself untouched */
+
+    /* vprintf(): both negative returns.
+     *  - vsprintf() itself fails (-1) on an encoding error: the
+     *    process never calls setlocale, so in the "C" locale the
+     *    wide snowman cannot be encoded (%ls -> EILSEQ). Nothing
+     *    is written. This is the num_chars < 0 branch.
+     *  - the write backend fails: the formatted text is produced
+     *    but filestream_write returns -1, which vprintf propagates
+     *    and the error flag is raised. */
+    stream = filestream_open(path, RETRO_VFS_FILE_ACCESS_READ_WRITE |
+          RETRO_VFS_FILE_ACCESS_UPDATE_EXISTING, RETRO_VFS_FILE_ACCESS_HINT_NONE);
+    assert(stream != NULL);
+    assert(printf_via(stream, "%ls", snowman) == -1);
+    assert(filestream_tell(stream) == 0);
+    forwarding_vfs.write = fail_write;
+    install_vfs(&forwarding_vfs, FILESTREAM_REQUIRED_VFS_VERSION);
+    assert(printf_via(stream, "x=%d", 7) == -1);
+    assert(filestream_error(stream) != 0);
+    forwarding_vfs.write = retro_vfs_file_write_impl;
+    install_vfs(&forwarding_vfs, FILESTREAM_REQUIRED_VFS_VERSION);
+    assert(filestream_close(stream) == 0);
+
+    /* read_file(): size failure, read failure and content-malloc
+     * failure all return 0 with *buf NULL and *len -1, and leave
+     * the file readable afterwards. The malloc countdown (1)
+     * allows filestream_open's RFILE allocation inside read_file
+     * and fails the content_buf allocation that follows it. */
+    forwarding_vfs.size = fail64;
+    install_vfs(&forwarding_vfs, FILESTREAM_REQUIRED_VFS_VERSION);
+    buf = (void *)0x1;
+    len = 99;
+    assert(filestream_read_file(path, &buf, &len) == 0);
+    assert(buf == NULL && len == -1);
+    /* Same size failure with no len out-param: error path taken
+     * with len == NULL. */
+    buf = (void *)0x1;
+    assert(filestream_read_file(path, &buf, NULL) == 0);
+    assert(buf == NULL);
+    forwarding_vfs.size = retro_vfs_file_size_impl;
+    install_vfs(&forwarding_vfs, FILESTREAM_REQUIRED_VFS_VERSION);
+
+    forwarding_vfs.read = fail_read;
+    install_vfs(&forwarding_vfs, FILESTREAM_REQUIRED_VFS_VERSION);
+    buf = (void *)0x1;
+    len = 99;
+    assert(filestream_read_file(path, &buf, &len) == 0);
+    assert(buf == NULL && len == -1);
+    forwarding_vfs.read = retro_vfs_file_read_impl;
+    install_vfs(&forwarding_vfs, FILESTREAM_REQUIRED_VFS_VERSION);
+
+    malloc_fail_after = 1;
+    buf = (void *)0x1;
+    len = 99;
+    assert(filestream_read_file(path, &buf, &len) == 0);
+    assert(buf == NULL && len == -1);
+    assert(malloc_fail_after == -1); /* exactly the content alloc failed */
+
+    buf = NULL;
+    len = -2;
+    assert(filestream_read_file(path, &buf, &len) == 1);
+    assert(len == (int64_t)strlen(content));
+    assert(buf != NULL && memcmp(buf, content, (size_t)len) == 0);
+    free(buf);
+
+    /* A successful read_file with no len out-param. */
+    buf = NULL;
+    assert(filestream_read_file(path, &buf, NULL) == 1);
+    assert(buf != NULL && memcmp(buf, content, strlen(content)) == 0);
+    free(buf);
+
+    /* write_file(): a backend short/error write (ret != size)
+     * reports false. Last, because the truncating open has
+     * already emptied the file by then. */
+    forwarding_vfs.write = fail_write;
+    install_vfs(&forwarding_vfs, FILESTREAM_REQUIRED_VFS_VERSION);
+    assert(!filestream_write_file(path, "zz", 2));
+    forwarding_vfs.write = retro_vfs_file_write_impl;
+    install_vfs(&forwarding_vfs, FILESTREAM_REQUIRED_VFS_VERSION);
+
+    /* close(): a failing close returns its error and does not
+     * free the stream; retrying through the real backend then
+     * succeeds and releases everything. */
+    stream = filestream_open(path, RETRO_VFS_FILE_ACCESS_READ,
+          RETRO_VFS_FILE_ACCESS_HINT_NONE);
+    assert(stream != NULL);
+    forwarding_vfs.close = fail_close;
+    install_vfs(&forwarding_vfs, FILESTREAM_REQUIRED_VFS_VERSION);
+    assert(filestream_close(stream) == -1);
+    forwarding_vfs.close = retro_vfs_file_close_impl;
+    install_vfs(&forwarding_vfs, FILESTREAM_REQUIRED_VFS_VERSION);
+    assert(filestream_close(stream) == 0);
+
+    /* Leave the fallback backend installed, as at entry. */
+    install_vfs(&forwarding_vfs, 0);
+    assert(unlink(path) == 0);
+}
+
+/* sha1_calculate (hash/rhash.c) is declared in <rhash.h>; the
+ * prototype is spelled out here because this target does not link
+ * rhash.c yet. It needs one CMake line (reported to the CMake owner):
+ *   target_sources(file_stream_test PRIVATE
+ *       "${src}/libretro-common/hash/rhash.c")
+ * plus the endian_bindings force-include rhash.c uses, e.g.
+ *   target_compile_options(file_stream_test PRIVATE
+ *       -include "${CMAKE_CURRENT_SOURCE_DIR}/endian_bindings.h")
+ * (the latter only if the platform build of rhash.c requires it). */
+int sha1_calculate(const char *path, char *result);
+
+/* A buffered fread() on a directory fails (EISDIR) yet returns 0,
+ * exactly like EOF. filestream_read must surface that as -1 with
+ * the error flag set and without the EOF flag, so consumers such
+ * as sha1_calculate report an error instead of an empty digest.
+ * Plain EOF (short/zero read with no stream error) still returns
+ * the short count / 0 with the EOF flag, on both the fallback and
+ * callback paths. */
+static void test_read_directory_error(void)
+{
+    char dirpath[] = "/tmp/m64_filestream_dir_XXXXXX";
+    char path[256];
+    uint8_t buf[64];
+    char digest[41];
+    RFILE *stream;
+
+    assert(mkdtemp(dirpath) != NULL);
+
+    stream = filestream_open(dirpath, RETRO_VFS_FILE_ACCESS_READ,
+          RETRO_VFS_FILE_ACCESS_HINT_NONE);
+    assert(stream != NULL);
+    assert(filestream_read(stream, buf, sizeof buf) == -1);
+    assert(filestream_error(stream) != 0);
+    assert(filestream_eof(stream) == 0);
+    assert(filestream_close(stream) == 0);
+
+    memset(digest, 'x', sizeof digest);
+    assert(sha1_calculate(dirpath, digest) == -1);
+
+    /* Callback-path short read at EOF is still EOF, not an error:
+     * with a VFS callback installed the wrapper must not consult
+     * the implementation handle's ferror state. */
+    make_tmp(path, sizeof path);
+    assert(filestream_write_file(path, "data", 4));
+    install_vfs(&forwarding_vfs, FILESTREAM_REQUIRED_VFS_VERSION);
+    stream = filestream_open(path, RETRO_VFS_FILE_ACCESS_READ,
+          RETRO_VFS_FILE_ACCESS_HINT_NONE);
+    assert(stream != NULL);
+    memset(buf, 0, sizeof buf);
+    assert(filestream_read(stream, buf, 32) == 4);
+    assert(memcmp(buf, "data", 4) == 0);
+    assert(filestream_eof(stream) != 0);
+    assert(filestream_error(stream) == 0);
+    assert(filestream_close(stream) == 0);
+    install_vfs(&forwarding_vfs, 0);
+
+    assert(unlink(path) == 0);
+    assert(rmdir(dirpath) == 0);
+}
+
 int main(void)
 {
     test_write_read_seek();
@@ -476,5 +737,7 @@ int main(void)
     test_text_and_formatted_io();
     test_error_paths();
     test_vfs_callbacks();
+    test_fault_paths();
+    test_read_directory_error();
     return 0;
 }
