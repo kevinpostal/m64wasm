@@ -605,24 +605,57 @@ test('a late join pauses existing players; disconnection pauses and restarts for
     assert.deepEqual(client.drain(), []);
 });
 
-test('late closes and stale messages after slot reuse cannot reach a different room', (t) => {
-    const { connect, request, tick } = fixture(t, { emptyRoomTtlMs: 5 });
+test('late guest messages and close cannot impersonate or evict a replacement', (t) => {
+    const { connect } = fixture(t);
     const [host, departing] = pair(connect, { max_players: 2 });
-    // During a close handshake the slot can be filled before the old
-    // connection emits close. Deliver the old close after that admission.
     departing.readyState = 2;
     const replacement = connect();
-    replacement.receive(join);
+    replacement.receive({ ...join, player_name: 'New' });
     assert.equal(replacement.drain()[0].player, 2);
+    assert.equal(host.drain().at(-1).type, 'room_started');
+
+    departing.receive({ type: 'player_settings', player_name: 'Old' });
+    departing.receive({ type: 'input', frame: 7 });
     departing.disconnect();
+    assert.deepEqual(host.drain(), []);
+    assert.deepEqual(replacement.drain(), []);
+    replacement.receive({ type: 'input', frame: 8 });
+    assert.deepEqual(host.drain(), [{ type: 'input', player: 2, frame: 8 }]);
     host.disconnect();
-    const [otherHost, otherClient] = pair(connect);
-    replacement.receive({ type: 'rom_ready' });
+    const promoted = replacement.drain().find(message => message.type === 'room_join');
+    assert.equal(promoted.role, 'host');
+    assert.deepEqual(promoted.player_list, [{ player: 1, name: 'New' }]);
+});
+
+test('replacing a closing host revokes its authority over the new match', (t) => {
+    const { connect } = fixture(t);
+    const former = connect();
+    former.receive(create);
+    former.readyState = 2;
+    const host = connect();
+    host.receive(join);
+    assert.equal(host.drain()[0].role, 'host');
+    const guest = connect();
+    guest.receive(join);
+    assert.equal(guest.drain().at(-1).type, 'room_started');
+    host.drain();
+    former.receive(Buffer.of(255));
+    former.disconnect();
+    assert.deepEqual(host.drain(), []);
+    host.receive(Buffer.of(7));
+    assert.deepEqual(guest.drain(), [Buffer.of(7)]);
+});
+
+test('a delayed close after room expiry cannot reach a different room', (t) => {
+    const { connect, request, tick } = fixture(t, { emptyRoomTtlMs: 5 });
+    const [host, departing] = pair(connect);
+    departing.readyState = 2;
+    host.disconnect();
     tick(6);
-    request('GET', '/');
-    replacement.receive({ type: 'error', message: 'late notice' });
-    assert.deepEqual(replacement.drain().at(-1), { type: 'error', message: 'The room has not started.' });
-    replacement.disconnect();
+    assert.equal(request('GET', '/').body.rooms, 0);
+    const [otherHost, otherClient] = pair(connect);
+    departing.receive({ type: 'rom_ready' });
+    departing.disconnect();
     assert.deepEqual(otherHost.drain(), []);
     assert.deepEqual(otherClient.drain(), []);
 });

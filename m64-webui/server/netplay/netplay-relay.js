@@ -908,7 +908,10 @@ function createNetplayRelay(options = {}) {
         const meta = peers.get(socket);
         if (!meta.room)
             return [meta, null];
-        return [meta, rooms.get(meta.room) || null];
+        // A CLOSING socket's slot can be reassigned before its close event.
+        // Its old metadata must not authorize messages or remove the new owner.
+        const room = rooms.get(meta.room);
+        return [meta, room && room.players.get(meta.player) === socket ? room : null];
     }
 
     function forwardJson(socket, message) {
@@ -1061,7 +1064,7 @@ function createNetplayRelay(options = {}) {
         });
 
         socket.on('close', () => {
-            const meta = peers.get(socket);
+            const [meta, room] = roomForSocket(socket);
             if (!meta.room) {
                 for (const room of rooms.values()) {
                     for (const [requestId, pending] of room.pendingJoins) {
@@ -1071,7 +1074,6 @@ function createNetplayRelay(options = {}) {
                 }
                 return;
             }
-            const room = rooms.get(meta.room);
             if (!room)
                 return;
             const wasRunning = room.state === 'running';
