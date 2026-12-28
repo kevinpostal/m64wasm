@@ -3331,3 +3331,32 @@ test('a stalled frame with no missing list still names a peer in the status', as
     assert.equal(el('Status').textContent,
         'network catch-up — missing a peer packet for frame 0');
 });
+
+test('an out-of-range room size selected in the DOM is rejected by room validation', async t => {
+    const host = await lobby(t, 'host', [1, 2]);
+    const input = host.el('MaxPlayers');
+    input.append(new window.Option('5', '5'));
+    input.value = '5';
+    assert.equal(input.value, '5');
+    assert.equal(input.selectedOptions[0].value, '5');
+    host.el('InputDelay').value = '2';
+    assert.equal(host.n.validateRoomInputs(), null);
+    assert.match(host.app.rivetsData.lblError, /Room size must be between 2 and 4/);
+    assert.match(host.el('Status').textContent, /Room size must be between 2 and 4/);
+});
+
+test('an out-of-range room size selected in the DOM cannot open a dedicated transport', async t => {
+    const { n, load, el, app, sockets } = fixture(t);
+    await load();
+    const input = el('MaxPlayers');
+    input.append(new window.Option('5', '5'));
+    input.value = '5';
+    assert.equal(input.value, '5');
+    assert.equal(input.selectedOptions[0].value, '5');
+    el('ServerUrl').value = 'unit.invalid/netplay';
+    el('InputDelay').value = '2';
+    await n.connectDedicated('host', null);
+    assert.equal(n.transport, null);
+    assert.deepEqual(sockets, []);
+    assert.match(app.rivetsData.lblError, /Room size must be between 2 and 4/);
+});
