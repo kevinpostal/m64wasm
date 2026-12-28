@@ -11,13 +11,14 @@ from inventory import digest, git, load, MANIFEST
 ADAPTERS = {
     'web': ('istanbul', 'emscripten-inline'),
     'native': ('clang18', 'clang18-gles', 'clang18-thr', 'clang18-gles-thr',
-               'pure-interpreter', 'cached-interpreter', 'cxd4-portable'),
+               'pure-interpreter', 'cached-interpreter', 'cxd4-portable',
+               'clang18-linux-x86-64-sse2', 'clang18-linux-i686'),
     'isa': ('armv7-neon-elf', 'armv7-neon-macho', 'armv7-thumb-neon-elf', 'armv7-thumb-neon-macho',
             'win64-nasm', 'win64-masm'),
     'php': ('xdebug',),
     'rust': ('llvm-branch',),
     'scripts': ('python2', 'shell'),
-    'shader': ('gles300', 'vulkan-clear', 'vulkan-vi', 'vulkan-vi-fetch-bug'),
+    'shader': ('gles300', 'vulkan-clear', 'vulkan-vi', 'vulkan-vi-fetch-bug', 'vulkan-upscale'),
 }
 
 

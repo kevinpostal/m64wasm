@@ -2,7 +2,7 @@
 
 static VkPipeline dispatch(const char *comp, const uint32_t *constants, uint32_t count, unsigned groups)
 {
-    const VkSpecializationMapEntry entries[] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
+    const VkSpecializationMapEntry entries[] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}, {4, 16, 4}};
     const VkSpecializationInfo spec = {count, entries, count * sizeof(*constants), constants};
     VkComputePipelineCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = layout,
@@ -81,8 +81,52 @@ void extract(const char *name, const char *comp, int probed)
     release(probes);
 }
 
+static void upscale(const char *name, const char *comp, int probed)
+{
+    enum { RDRAM = 32, LOCAL = 8, SAMPLES = 4, COUNTERS = 96 };
+    const int pre = !strncmp(name, "upscale-pre-", 12);
+    CHECK(pre || !strncmp(name, "upscale-post-", 13));
+    const char *width = name + (pre ? 12 : 13);
+    const unsigned shift = !strcmp(width, "8") ? 0 : !strcmp(width, "16") ? 1 : 2;
+    CHECK(shift != 2 || !strcmp(width, "32"));
+    // Four pixels straddle the RDRAM wrap. In the halfword case a separate
+    // depth surface starts at byte 12, so each active lane calls the helper twice.
+    const unsigned addr = RDRAM - (2u << shift);
+    const unsigned depth = shift == 1 ? 12 : addr;
+    const uint32_t registers[] = {4, addr >> shift, depth >> 1};
+    const uint32_t constants[] = {RDRAM, shift, addr == depth, LOCAL, SAMPLES};
+    const uint8_t hidden[] = {0, 1, 2, 3, 3, 2, 1, 0, 1, 2, 3, 0, 2, 1, 0, 3};
+    struct Buffer memory[] = {
+        buffer(RDRAM), buffer(RDRAM / 2), buffer(RDRAM),
+        buffer(RDRAM * SAMPLES), buffer(RDRAM / 2 * SAMPLES),
+        buffer(LOCAL * COUNTERS * sizeof(uint32_t)),
+    };
+    uint8_t *ram = (uint8_t *)memory[0].words;
+    uint8_t *ref = (uint8_t *)memory[2].words;
+    for (unsigned i = 0; i < RDRAM; i++) ram[i] = 0x10 + i;
+    memcpy(memory[1].words, hidden, sizeof(hidden));
+    for (unsigned i = 2; i <= 4; i++) memset(memory[i].words, 0xa5, memory[i].size);
+    // Byte 1, word 1 and depth pixel 0 already match. In particular, byte
+    // zero changes without its odd partner, so hidden byte 0 must survive.
+    ref[1] = ram[1];
+    memcpy(ref + 4, ram + 4, 4);
+    memcpy(ref + 12, ram + 12, 2);
+    for (unsigned i = 0; i < 6; i++) bind_buffer(0, i, memory[i]);
+    vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(registers), registers);
+    VkPipeline pipeline = dispatch(comp, constants, 5, 1);
+    submit();
+    for (unsigned i = 2; i <= (pre ? 4u : 2u); i++) emit(memory[i].words, memory[i].size);
+    if (probed) emit(memory[5].words, memory[5].size);
+    vkDestroyPipeline(device, pipeline, NULL);
+    for (unsigned i = 0; i < 6; i++) release(memory[i]);
+}
+
 void compute(const char *name, const char *comp, int probed)
 {
+    if (!strncmp(name, "upscale-", 8)) {
+        upscale(name, comp, probed);
+        return;
+    }
     const int indirect = !strcmp(name, "indirect");
     const int resolve = !strcmp(name, "resolve");
     CHECK(indirect || resolve || !strcmp(name, "mask"));

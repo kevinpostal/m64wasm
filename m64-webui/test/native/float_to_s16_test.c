@@ -15,5 +15,13 @@ int main(void)
     assert(result[1] == 5678);
     convert_float_to_s16(result + 1, input, 12);
     assert(memcmp(result, expected, sizeof expected) == 0);
+#ifdef TEST_SSE2
+    // The SIMD block uses nearest-even, whereas the scalar tail truncates.
+    const float fractional[] = {-1.75f / 32768, 1.75f / 32768, 2.5f / 32768, 3.5f / 32768,
+                                -2.5f / 32768, -3.5f / 32768, 1, -1, 1.75f / 32768};
+    const int16_t rounded[] = {-2, 2, 2, 4, -2, -4, 32767, -32768, 1};
+    convert_float_to_s16(result, fractional, 9);
+    assert(memcmp(result, rounded, sizeof rounded) == 0);
+#endif
     return 0;
 }

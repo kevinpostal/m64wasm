@@ -149,6 +149,100 @@ void main()''').replace('ivec2 pix =', '''if (gl_FragCoord.x < 0.0)
                 with self.assertRaisesRegex(ValueError, 'Inconsistent divot call count'):
                     shader.normalize(root, out, files, variant)
 
+    def test_upscale_trace(self):
+        variant = 'vulkan-upscale'
+        for phase, helper in (('pre', 'update_rdram'), ('post', 'copy_rdram')):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                out = root / 'out'
+                out.mkdir()
+                tests = root / shader.TEST
+                tests.parent.mkdir(parents=True)
+                tests.symlink_to(ROOT / shader.TEST, target_is_directory=True)
+                name = f'upscale-{phase}-16'
+                expected, paths = CASES[variant][name]
+                target = paths[0]
+                src = ROOT / target
+                copied = root / target
+                copied.parent.mkdir(parents=True)
+                for header in ('small_types.h', 'fb_formats.h'):
+                    copied.with_name(header).write_bytes(src.with_name(header).read_bytes())
+                # Keep these controls in scratch. Only lanes 0..7 run, and
+                # the unused helper must not acquire hits.
+                source = src.read_text().replace('void main()', '''void unused()
+{
+    uint untouched = 1u;
+}
+void main()''').replace('if (index >= registers.num_pixels)', '''if (index >= 8u)
+        return;
+    if (index >= registers.num_pixels)''')
+                copied.write_text(source)
+                shader.collect(root, out, paths, variant)
+                report = shader.normalize(root, out, paths, variant)[target]
+                hits = {p[4]: p[5] for p in report['functions']}
+                self.assertEqual(hits, {'unused': 0, 'main': 24, f'{helper}_8': 4,
+                                        f'{helper}_16': 8, f'{helper}_32': 4})
+                self.assertEqual(sum(p[5] == 0 for p in report['statements']), 2)
+                self.assertEqual(sum(p[5] == 0 for p in report['lines']), 3)
+                self.assertEqual([p[5] for p in report['branches'] if p[4].startswith('case ')], [4, 4, 4])
+                self.assertEqual([p[5] for p in report['branches'][-9:]], [0, 24, 12, 12, 4, 4, 4, 4, 8])
+                binary = out / f'{name}.probed.bin'
+                raw = binary.read_bytes()
+                offset = 32 + len(expected)
+                mapped = shader.UpscaleDomain(copied)
+                lane = mapped.stride * 4
+                other = (out / f'upscale-{phase}-8.probed.bin').read_bytes()
+                bad = bytearray(raw)
+                bad[offset:offset + lane] = other[offset:offset + lane]
+                binary.write_bytes(bad)
+                with self.assertRaisesRegex(ValueError, 'wrong upscale specialization'):
+                    shader.normalize(root, out, paths, variant)
+                if phase == 'pre':
+                    for label, counts, expr in (('init', [3, 7, 3], 'int i = 0'),
+                                                ('test', [15, 35, 15], 'i < NUM_SAMPLES'),
+                                                ('step', [12, 28, 12], 'i++')):
+                        sites = [p for p in report['statements'] if p[4] == label]
+                        self.assertEqual([p[5] for p in sites], counts)
+                        for line, start, end_line, end, _, _ in sites:
+                            self.assertEqual(line, end_line)
+                            self.assertEqual(source.splitlines()[line - 1][start:end], expr)
+                    # Lane 0 enters the second loop. Losing one exit probe
+                    # must fail even when all sample outputs are correct.
+                    exit_bit = list(mapped.loops.values())[1][2]
+                    bad = bytearray(raw)
+                    bad[offset + 4 * (exit_bit.bit_length() - 1)] ^= 1
+                    binary.write_bytes(bad)
+                    with self.assertRaisesRegex(ValueError, 'sample loop counters'):
+                        shader.normalize(root, out, paths, variant)
+                binary.write_bytes(raw)
+                for mode in ('original', 'probed'):
+                    image = out / f'{name}.{mode}.bin'
+                    good = image.read_bytes()
+                    bad = bytearray(good)
+                    bad[31 + len(expected)] ^= 1
+                    image.write_bytes(bad)
+                    with self.assertRaisesRegex(ValueError, 'incorrect GPU output'):
+                        shader.normalize(root, out, paths, variant)
+                    image.write_bytes(good)
+
+    def test_upscale_unmapped_flow(self):
+        _, (path,) = CASES['vulkan-upscale']['upscale-pre-8']
+        src = ROOT / path
+        with tempfile.TemporaryDirectory() as tmp:
+            copied = Path(tmp) / src.name
+            header = copied.with_name('small_types.h')
+            header.write_bytes(src.with_name('small_types.h').read_bytes())
+            source = src.read_text()
+            for old, new in [('break;', ''), ('i++', 'i += 2'), ('i < NUM_SAMPLES', 'i < 4 && i < NUM_SAMPLES'),
+                             ('vram_upscaled8.elems', 'return;\n            vram_upscaled8.elems')]:
+                copied.write_text(source.replace(old, new, 1))
+                with self.subTest(change=new), self.assertRaises(ValueError):
+                    shader.UpscaleDomain(copied)
+            copied.write_text(source)
+            header.write_bytes(header.read_bytes() + b'\nvoid ignored() {}\n')
+            with self.assertRaisesRegex(ValueError, 'Unreviewed GLSL include'):
+                shader.UpscaleDomain(copied)
+
     def test_vram_include_mapping(self):
         _, (target,) = CASES['vulkan-vi']['extract-8888']
         src = (ROOT / target).read_bytes()

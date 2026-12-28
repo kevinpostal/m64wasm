@@ -13,6 +13,12 @@ from pathlib import Path
 
 
 CXD4 = "m64-webui/code/src/mupen64plus-rsp-cxd4/"
+# Match the actual test executable's ELF class and e_machine, not just the
+# host CPU. The i686 binary exercises the 32-byte allocator on a 64-bit host.
+X86_BUILDS = {
+    "clang18-linux-x86-64-sse2": (["-DTEST_SSE2=ON", "-DCMAKE_C_FLAGS=-m64"], 2, 62),
+    "clang18-linux-i686": (["-DCMAKE_C_FLAGS=-m32 -march=i686"], 1, 3),
+}
 
 
 def _targets(paths, variant):
@@ -42,6 +48,7 @@ def collect(root: Path, out: Path, paths: list[str], variant: str):
         build = Path(scratch)
         subprocess.run(["cmake", "-G", "Ninja", "-S", root / "m64-webui/test/native",
                         "-B", build, f"-DCMAKE_C_COMPILER={clang}",
+                        *(X86_BUILDS[variant][0] if variant in X86_BUILDS else []),
                         f"-DHAVE_OPENGLES={'ON' if 'gles' in variant else 'OFF'}",
                         f"-DHAVE_THR_AL={'ON' if 'thr' in variant else 'OFF'}"], check=True)
         subprocess.run(["cmake", "--build", build, "--target",
@@ -60,6 +67,9 @@ def collect(root: Path, out: Path, paths: list[str], variant: str):
                 with (out / f"{name}.ast.json").open("wb") as ast:
                     subprocess.run([*args, "-fsyntax-only", "-Xclang", "-ast-dump=json"],
                                    cwd=unit["directory"], stdout=ast, check=True)
+            if variant in X86_BUILDS:
+                with (build / f"{name}_test").open("rb") as binary:
+                    (out / f"{name}.elf-header").write_bytes(binary.read(20))
             env = {**os.environ, "LLVM_PROFILE_FILE": str(build / f"{name}-%p.profraw")}
             test = variant if cpu else name
             subprocess.run(["ctest", "--test-dir", build, "--output-on-failure", "--no-tests=error",
@@ -119,6 +129,14 @@ def _ast_sites(ast, source, path):
         end = end.get(location, end)
         return (*coordinate(begin["offset"]), *coordinate(end["offset"] + end["tokLen"]))
 
+    def has_default(node):
+        # Stacked labels nest in Clang's AST (case A: default: ...).
+        # A nested switch owns its own labels, never the outer default.
+        if node.get("kind") == "SwitchStmt":
+            return False
+        return node.get("kind") == "DefaultStmt" or any(
+            has_default(child) for child in node.get("inner", ()))
+
     def decisions(node):
         kind = node.get("kind")
         children = node.get("inner", [])
@@ -129,7 +147,7 @@ def _ast_sites(ast, source, path):
             line, col = span(node)[:2]
             yield (line, col, line, col + len("default"))
         elif kind == "SwitchStmt":
-            if not any(item["kind"] == "DefaultStmt" for item in children[-1]["inner"]):
+            if not has_default(children[-1]):
                 # An implicit default gets a branch at the selector expression.
                 yield span(children[0])
         if kind in ("BinaryConditionalOperator", "IndirectGotoStmt"):
@@ -261,6 +279,11 @@ def normalize(root: Path, out: Path, paths: list[str], variant: str) -> dict:
     cpu = variant.endswith("-interpreter")
     targets = {} if cpu else _targets(paths, variant)
     for target in (["interpreter"] if cpu else targets):
+        if variant in X86_BUILDS:
+            _, elf_class, machine = X86_BUILDS[variant]
+            header = (out / f"{target}.elf-header").read_bytes()
+            if header[:6] != b"\x7fELF" + bytes([elf_class, 1]) or header[18:] != bytes([machine, 0]):
+                raise ValueError(f"{target}: wrong executable architecture for {variant}")
         report = json.loads((out / f"{target}.llvm.json").read_bytes())
         if report["type"] != "llvm.coverage.json.export" or report["version"] != "2.0.1":
             raise ValueError("Unsupported LLVM coverage export")

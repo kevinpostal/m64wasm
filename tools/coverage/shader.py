@@ -1,7 +1,8 @@
-"""Read back GPU probes for a restricted GLSL subset without loops or short circuits.
+"""Read back GPU probes for a restricted GLSL subset without short circuits.
 
-Single-visit programs use one bit per site. The divot filter calls helpers
-repeatedly and instead records validated per-site counts for each fragment.
+Single-visit programs use one bit per site. Repeated calls in the divot
+filter and upscaling passes use per-invocation counters. Only the upscaler's
+bounded sample loops and non-fallthrough switch are admitted.
 """
 
 from collections import defaultdict
@@ -30,7 +31,7 @@ DECLARATION = re.compile(r'''
 BUILTINS = {'vec2', 'vec4', 'ivec2', 'uvec4', 'uint', 'int', 'float', 'texture', 'textureLod', 'texelFetch',
             'any', 'greaterThanEqual', 'imageStore', 'ivec3', 'texelFetchOffset'}
 
-# Only this reviewed pair of flat headers is admitted. Their contents are
+# Only reviewed flat headers are admitted. Their contents are
 # compiled into both versions; neither header receives execution credit here.
 VRAM_HEADERS = {
     'small_types.h': 'd6ede51ef9b5c076fe4c8b94edd9dfe8e299e850663c21702df7642185ace6f1',
@@ -44,6 +45,15 @@ VRAM_DECLARATION = re.compile(r'''
 ''', re.X)
 
 
+UPSCALE_BUILTINS = BUILTINS | {'uint8_t', 'uint16_t'}
+UPSCALE_DECLARATION = re.compile(r'''
+    \#include\ "(?:small_types|fb_formats)\.h"
+  | layout\(local_size_x_id\ =\ 3\)\ in;
+  | layout\(constant_id\ =\ [0124]\)\ const\ (?:int|bool)\ \w+\ =\ (?:false|\d+(?:\ \*\ \d+)*);
+  | const\ int\ RDRAM_MASK_\d+\ =\ RDRAM_(?:SIZE\ -\ 1|MASK_8\ >>\ [12]);
+''', re.X)
+
+
 def require(ok, message):
     if not ok:
         raise ValueError(message)
@@ -51,12 +61,13 @@ def require(ok, message):
 
 class Shader:
     counted = False
+    upscale = False
 
     def __init__(self, source, stage, es, vram_dir=None):
         self.source = self.original = source
         self.invocations, self.index = STAGES[stage]
         self.es = es
-        self.vram = vram_dir is not None
+        self.vram = vram_dir is not None and not self.upscale
         self.called = False
         if self.vram:
             require(stage == 'comp' and not es, 'Invalid VRAM stage')
@@ -79,18 +90,24 @@ class Shader:
         require(self.take() == version, f'Expected {version}')
         if self.peek() == '#extension GL_EXT_samplerless_texture_functions : require':
             self.take()
-        while DECLARATION.fullmatch(self.peek()) or (self.vram and VRAM_DECLARATION.fullmatch(self.peek())):
+        while (DECLARATION.fullmatch(self.peek()) or (self.vram and VRAM_DECLARATION.fullmatch(self.peek()))
+               or (self.upscale and UPSCALE_DECLARATION.fullmatch(self.peek()))):
             declaration = self.take()
             if not declaration.endswith(';') and not declaration.startswith('#include'):
                 require(self.take() == '{', 'Missing interface block')
-                while re.fullmatch(r'(?:float|uint|uvec4|int|ivec2|mem_u8|mem_u16) \w+(?:\[\d*\])?;', self.peek()):
+                while (re.fullmatch(r'(?:float|uint|uvec4|int|ivec2|mem_u8|mem_u16) \w+(?:\[\d*\])?;', self.peek())
+                       or (self.upscale and self.peek() in ('uint8_t elems[];', 'uint16_t elems[];',
+                                                            'uint num_pixels, fb_addr, fb_depth_addr;'))):
                     self.take()
                 require(re.fullmatch(r'}(?: \w+)?;', self.take()), 'Unsupported interface member')
         header = '\n'.join(lines[:self.current()[0] - 1])
         if self.vram:
             require('layout(local_size_x = 16, local_size_y = 8) in;' in header, 'Unknown workgroup dimensions')
+        if vram_dir is not None:
+            headers = self.headers if self.upscale else VRAM_HEADERS
+            require(header.count('#include') == len(headers), 'Unexpected shader include')
             body_tokens = set(re.findall(r'\w+', '\n'.join(lines[self.current()[0] - 1:])))
-            for filename, digest in VRAM_HEADERS.items():
+            for filename, digest in headers.items():
                 contents = (vram_dir / filename).read_bytes()
                 require(sha256(contents).hexdigest() == digest, f'Unreviewed GLSL include: {filename}')
                 directive = f'#include "{filename}"'
@@ -104,13 +121,15 @@ class Shader:
             qualifier = 'flat' if stage == 'vert' else 'layout(location=1)'
             storage = f'{qualifier} out highp uint m64Probe;'
         else:
-            binding = 4 if stage == 'frag' else 3
+            binding = 5 if self.upscale else 4 if stage == 'frag' else 3
             storage = f'layout(set=0,binding={binding},std430) buffer M64Trace {{ uint m64Probe[]; }};'
         self.output = [header, storage]
         while self.pos < len(self.code):
             match = re.fullmatch(r'void\s+(\w+)\(\)', self.peek())
             if self.vram and not match:
                 match = re.fullmatch(r'uvec4 (fetch_color)\(ivec2 \w+\)', self.peek())
+            if self.upscale and not match:
+                match = re.fullmatch(r'void ((?:copy|update)_rdram_(?:8|16|32))\(uint index\)', self.peek())
             if self.counted and not match:
                 match = (re.fullmatch(r'void (swap)\(inout uint a, inout uint b\)', self.peek()) or
                          re.fullmatch(r'uint (median3)\(uint left, uint center, uint right\)', self.peek()))
@@ -142,10 +161,14 @@ class Shader:
         self.pos += 1
         return text
 
-    def site(self, metric, label):
+    def site(self, metric, label, part=None):
         line, col, text = self.current()
+        if part is not None:
+            col += text.index(part)
+            text = part
         bit = 1 << len(self.points)
-        require(bit < 1 << (64 if self.vram or self.counted else 32), 'Shader exceeds the trace word')
+        limit = self.stride if self.upscale else 64 if self.vram or self.counted else 32
+        require(bit < 1 << limit, 'Shader exceeds the trace word')
         self.points.append((metric, [line, col, line, col + len(text), label], bit))
         return bit
 
@@ -193,6 +216,8 @@ class Shader:
             require(not self.called and 'fetch_color' in self.functions, 'Repeated or recursive shader call')
             self.called = True
             callee = 'fetch_color'
+        elif self.upscale and re.fullmatch(r'(?:copy|update)_rdram_(?:8|16|32)\((?:color|depth)_index\);', text):
+            callee = calls[0]
         elif self.counted and re.fullmatch(r'swap\(\w+, \w+\);', text):
             callee = 'swap'
         elif self.counted and re.fullmatch(r'uint \w+ = median3\([\w., ]+\);', text):
@@ -200,8 +225,9 @@ class Shader:
         if callee:
             require(callee in self.functions, 'Forward or recursive shader call')
             calls.remove(callee)
+        builtins = UPSCALE_BUILTINS if self.upscale else BUILTINS
         require(not re.search(r'\?|&&|\|\||\^\^|#|\b(?:for|while|do|switch|discard|break|continue)\b', text)
-                and set(calls) <= BUILTINS, f'Unmapped expression at {line}:{col}: {text}')
+                and set(calls) <= builtins, f'Unmapped expression at {line}:{col}: {text}')
         bit = self.site('statements', 'if' if conditional else 'statement')
         self.probe(bit)
         if conditional:
@@ -224,6 +250,7 @@ class Shader:
             return bit, (then, otherwise)
         returning = re.fullmatch(r'return(?: \w+)?;', text)
         require(returning or callee or re.fullmatch(r'(?:\w+\s+)?\w+(?:\.\w+|\[[^;{}]+\])?\s*(?:[+*&]|>>)?=\s*[^;{}]+;', text)
+                or (self.upscale and re.fullmatch(r'\w+\.elems\[[^;{}]+\] = [^;{}]+;', text))
                 or re.fullmatch(r'imageStore\([^;{}]+\);', text), f'Unsupported shader statement at {line}:{col}: {text}')
         self.output.append(self.take())
         return bit, 'return' if returning else callee
@@ -362,14 +389,151 @@ class DivotFilter(Shader):
             require(not any(words[start + len(self.points):start + 64]), 'Unknown divot counters')
             for bit, value in counts.items():
                 totals[bit] += value
-        result = {'lines': [], 'statements': [], 'branches': [], 'functions': [], 'na': {}}
-        lines = defaultdict(int)
-        for metric, span, bit in self.points:
-            result[metric].append(span + [totals[bit]])
-            if metric != 'branches':
-                lines[span[0]] = totals[bit]
-        result['lines'] = [[line, 0, line, 0, 'glsl', hits] for line, hits in lines.items()]
-        return result
+        return counted_metrics(self.points, totals)
+
+
+def counted_metrics(points, totals):
+    result = {'lines': [], 'statements': [], 'branches': [], 'functions': [], 'na': {}}
+    lines = defaultdict(int)
+    for metric, span, bit in points:
+        result[metric].append(span + [totals[bit]])
+        # A loop header contains multiple statements. The test runs once
+        # more than the increment; it also covers a zero-trip loop.
+        lines[span[0]] = max(lines[span[0]], totals[bit])
+    result['lines'] = [[line, 0, line, 0, 'glsl', hits] for line, hits in lines.items()]
+    return result
+
+
+class UpscaleDomain(Shader):
+    upscale = True
+    stride = 96
+
+    def __init__(self, path):
+        self.headers = {'small_types.h': VRAM_HEADERS['small_types.h']}
+        self.pre = path.name == 'update_upscaled_domain_pre.comp'
+        if not self.pre:
+            self.headers['fb_formats.h'] = '9fcce838f9491ad657650a7858c6fe7825d31022157b66886af1bf03bfdfd4fe'
+        self.loops = {}
+        self.in_loop = False
+        self.cases = []
+        self.outcomes = defaultdict(list)
+        super().__init__(path.read_bytes(), 'comp', False, path.parent)
+        require(len(self.cases) == 3 and len(self.loops) == (3 if self.pre else 0), 'Incomplete upscale control flow')
+        self.invocations = 8
+        self.trace = struct.Struct(f'<{self.invocations * self.stride}I')
+
+    def counter(self, bit):
+        return f'atomicAdd(m64Probe[{self.stride}u * {self.index} + {bit.bit_length() - 1}u], 1u)'
+
+    def probe(self, bit):
+        self.output.append(self.counter(bit) + ';')
+
+    def statement(self):
+        text = self.peek()
+        if self.in_loop:
+            require(not re.search(r'\b(?:switch|for|return)\b', text), 'Unsupported sample loop control flow')
+        if text == 'switch (FB_SIZE_LOG2)':
+            switch = self.site('statements', 'switch')
+            self.probe(switch)
+            self.output.append(self.take())
+            require(self.take() == '{', 'Missing pixel-size switch body')
+            self.output.append('{')
+            # FB_SIZE_LOG2 is specialized only to 0, 1 or 2. Each source arm
+            # has its own label, call and explicit break, without fallthrough.
+            for size in range(3):
+                require(self.peek() == f'case {size}:', 'Unmapped pixel-size case')
+                edge = self.site('branches', f'case {size}')
+                self.output.append(self.take())
+                self.probe(edge)
+                call = super().statement()
+                require(isinstance(call[1], str) and call[1].endswith(f'_rdram_{8 << size}'),
+                        'Unexpected pixel-size callee')
+                require(self.peek() == 'break;', 'Unsupported pixel-size fallthrough')
+                stop = self.site('statements', 'break')
+                self.probe(stop)
+                self.output.append(self.take())
+                self.cases.append((edge, [call, (stop, None)]))
+            require(self.take() == '}', 'Unmapped pixel-size arm')
+            self.output.append('}')
+            return switch, self.cases
+
+        if text == 'for (int i = 0; i < NUM_SAMPLES; i++)':
+            init = self.site('statements', 'init', 'int i = 0')
+            test = self.site('statements', 'test', 'i < NUM_SAMPLES')
+            yes = self.site('branches', 'true', 'i < NUM_SAMPLES')
+            no = self.site('branches', 'false', 'i < NUM_SAMPLES')
+            step = self.site('statements', 'step', 'i++')
+            self.take()
+            # Preserve control flow and scope; the comma operator evaluates
+            # the probe before the original initializer, condition or step.
+            self.output.append(f'for (int i = ({self.counter(init)}, 0); '
+                               f'({self.counter(test)}, i < NUM_SAMPLES); ({self.counter(step)}, i++))')
+            require(self.peek() == '{', 'Missing sample loop body')
+            self.in_loop = True
+            _, body = self.arm(yes)
+            self.in_loop = False
+            # The only exit from this restricted loop is the false edge.
+            self.probe(no)
+            self.loops[init] = test, yes, no, step, body
+            return init, None
+
+        bit, action = super().statement()
+        if isinstance(action, tuple):
+            self.outcomes[text].append(action[0][0])
+        return bit, action
+
+    def validate_dispatch(self, name, words):
+        size = {'8': 0, '16': 1, '32': 2}[name.rsplit('-', 1)[1]]
+        for lane in range(self.invocations):
+            start = lane * self.stride
+            counts = {1 << i: n for i, n in enumerate(words[start:start + self.stride])}
+            require(not any(words[start + len(self.points):start + self.stride]), 'Unknown upscale counters')
+            calls = defaultdict(int, main=1)
+
+            def walk(body, count):
+                returned = 0
+                for bit, action in body:
+                    require(counts[bit] == count, 'Inconsistent upscale statement count')
+                    if bit in self.loops:
+                        test, yes, no, step, child = self.loops[bit]
+                        require([counts[b] for b in (test, yes, no, step)] == [5 * count, 4 * count, count, 4 * count],
+                                'Inconsistent sample loop counters')
+                        require(not walk(child, counts[yes]), 'Early return from sample loop')
+                    elif action == 'return':
+                        returned += count
+                        count = 0
+                    elif isinstance(action, str):
+                        calls[action] += count
+                    elif action:
+                        require(sum(counts[b] for b, _ in action) == count, 'Missing upscale branch outcome')
+                        exits = sum(walk(child, counts[edge]) for edge, child in action)
+                        returned += exits
+                        count -= exits
+                return returned
+
+            for function, (entry, body) in reversed(self.functions.items()):
+                require(counts[entry] == calls[function], 'Inconsistent upscale call count')
+                walk(body, calls[function])
+
+            # Structural validation alone would accept another lane's valid
+            # trace. Check the specialized format, bounds, and changed pixels
+            # independently of the output bytes, before merging dispatches.
+            active = lane < 4
+            require(counts[self.cases[size][0]] == active, f'{name}: wrong upscale specialization or lane')
+            expected = {'if (index >= registers.num_pixels)': not active,
+                        'if (!COLOR_DEPTH_ALIAS)': active and size == 1}
+            if self.pre:
+                changed = (1, 2, 2, 2) if size == 1 else (1, 1, 1, 0)
+                expected['if (real_word != reference_word)'] = changed[lane] if active else 0
+                expected['if ((index & 1u) != 0u)'] = 4 if size == 0 and lane == 1 else 0
+            for condition, hits in expected.items():
+                require(condition in self.outcomes and sum(counts[b] for b in self.outcomes[condition]) == hits,
+                        f'{name}: inconsistent {condition} in lane {lane}')
+
+    def metrics(self, words):
+        totals = {bit: sum(words[i] for i in range(slot, len(words), self.stride))
+                  for slot, (_, _, bit) in enumerate(self.points)}
+        return counted_metrics(self.points, totals)
 
 
 def cases(root, paths, variant):
@@ -387,6 +551,8 @@ def cases(root, paths, variant):
                 src = root / path
                 if src.name == 'vi_divot.frag':
                     mapped[path] = DivotFilter(src, variant == 'vulkan-vi-fetch-bug')
+                elif variant == 'vulkan-upscale':
+                    mapped[path] = UpscaleDomain(src)
                 else:
                     mapped[path] = Shader(src.read_bytes(), stage, variant == 'gles300',
                                           src.parent if src.name == 'extract_vram.comp' else None)
@@ -395,7 +561,7 @@ def cases(root, paths, variant):
         for path, shader in shaders.items():
             digest.update(path.encode())
             digest.update(sha256(shader.source).digest())
-            if shader.vram or shader.counted:
+            if shader.vram or shader.counted or shader.upscale:
                 digest.update(sha256(shader.original).digest())
             digest.update(sha256(shader.probed).digest())
         yield name, stages, expected, shaders, digest.digest()
@@ -428,7 +594,7 @@ def collect(root: Path, out: Path, paths: list[str], variant: str):
                         src.write_bytes(shader.original if mode == 'original' else shader.probed)
                         if not es:
                             binary = src.with_suffix(f'.{stage}.spv')
-                            target = ['--target-env', 'vulkan1.2'] if shader.vram else []
+                            target = ['--target-env', 'vulkan1.2'] if shader.vram or shader.upscale else []
                             subprocess.run(['glslangValidator', '-V', *target, '-o', binary, src], check=True)
                             src = binary
                         compiled[key] = src
@@ -458,6 +624,8 @@ def normalize(root: Path, out: Path, paths: list[str], variant: str) -> dict:
             words = shader.trace.unpack_from(data, offset)
             if shader.vram:
                 shader.validate_scanout(name, expected, words)
+            if shader.upscale:
+                shader.validate_dispatch(name, words)
             traces[path, shader].extend(words)
             offset += shader.trace.size
     require(set(out.glob('*.bin')) == files, 'Unexpected shader readback')

@@ -36,6 +36,27 @@ EXTRACT = {
     'scaled': scanout('33020007 22030007 33030007 22000007', '11020007 00abff07 11030007 12345607'),
 }
 
+# RDRAM bytes 10..2f. Four color pixels straddle the wrap; only the
+# halfword case also updates a disjoint depth surface (bytes 1c..23).
+# Each vector is (new reference, one 2x sample, that sample's hidden bits).
+UPSCALE = {
+    8: (
+        '1011a5a5 14151617 a5a5a5a5 1c1da5a5 a5a5a5a5 a5a5a5a5 a5a5a5a5 a5a52e2f',
+        '10a5a5a5 a5a5a5a5 a5a5a5a5 a5a5a5a5 a5a5a5a5 a5a5a5a5 a5a5a5a5 a5a52e2f',
+        'a5a5a5a5 a5a5a5a5 a5a5a5a5 a5a5a503',
+    ),
+    16: (
+        '10111213 14151617 a5a5a5a5 1c1d1e1f 20212223 a5a5a5a5 a5a5a5a5 2c2d2e2f',
+        '10111213 a5a5a5a5 a5a5a5a5 a5a51e1f 20212223 a5a5a5a5 a5a5a5a5 2c2d2e2f',
+        '0001a5a5 a5a5a500 0102a5a5 a5a50003',
+    ),
+    32: (
+        '10111213 14151617 a5a5a5a5 1c1da5a5 a5a5a5a5 a5a5a5a5 28292a2b 2c2d2e2f',
+        '10111213 a5a5a5a5 a5a5a5a5 a5a5a5a5 a5a5a5a5 a5a5a5a5 28292a2b 2c2d2e2f',
+        '0001a5a5 a5a5a5a5 a5a5a5a5 02010003',
+    ),
+}
+
 RDP = 'm64-webui/code/src/mupen64plus-video-paraLLEl/parallel-rdp/parallel-rdp/shaders/'
 # Full-coverage triples keep the center, even if it is an outlier. Otherwise
 # the RGB channels use the median independently, retaining the center coverage.
@@ -51,6 +72,13 @@ CASES = {
         'indirect': (pack('<4I', 0, 1, 1, 0) * 20, (RDP + 'clear_indirect_buffer.comp',)),
         'mask': (MASK, (RDP + 'clear_write_mask.comp',)),
         'resolve': (RESOLVE, (RDP + 'masked_rdram_resolve.comp',)),
+    },
+    'vulkan-upscale': {
+        f'upscale-{phase}-{width}': (
+            bytes.fromhex(ref) + (bytes.fromhex(color) * 4 + bytes.fromhex(hidden) * 4 if phase == 'pre' else b''),
+            (RDP + f'update_upscaled_domain_{phase}.comp',),
+        )
+        for phase in ('pre', 'post') for width, (ref, color, hidden) in UPSCALE.items()
     },
     'vulkan-vi-fetch-bug': {
         'divot-fetch': (DIVOT + FETCH_BUG, DIVOT_STAGES),

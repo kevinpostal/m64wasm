@@ -115,6 +115,7 @@ int main(int argc, char **argv)
     CHECK(argc == 4 || argc == 5);
     int draw = argc == 5, probed = !strcmp(argv[2], "probed");
     int vram = !draw && !strncmp(argv[1], "extract-", 8);
+    int upscale = !draw && !strncmp(argv[1], "upscale-", 8);
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
     VkInstanceCreateInfo instance_info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
     VkInstance instance;
@@ -142,7 +143,7 @@ int main(int argc, char **argv)
     };
     VkPhysicalDeviceDynamicRenderingFeatures dynamic = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES, .dynamicRendering = draw,
-        .pNext = vram ? &storage16 : NULL,
+        .pNext = vram || upscale ? &storage16 : NULL,
     };
     VkDeviceCreateInfo dinfo = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qinfo,
@@ -154,22 +155,27 @@ int main(int argc, char **argv)
     VkDescriptorType first = draw ? (!strcmp(argv[1], "deinterlace") ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER :
                               VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) :
                              (vram ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-    VkDescriptorPoolSize sizes[] = {{first, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}};
+    // Upscaling consumes bindings 0..4 for RDRAM and uses 5 for counters.
+    const unsigned bindings0 = upscale ? 6 : 5;
+    VkDescriptorPoolSize sizes[] = {
+        {first, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, bindings0 - 1}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
+    };
     VkDescriptorPoolCreateInfo pool_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 2, .poolSizeCount = 3, .pPoolSizes = sizes,
     };
     VkDescriptorPool pool;
     VK(vkCreateDescriptorPool(device, &pool_info, NULL, &pool));
-    VkDescriptorSetLayoutBinding bindings[6];
-    for (unsigned i = 0; i < 6; i++) {
-        VkDescriptorType type = i == 5 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : i ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : first;
-        bindings[i] = (VkDescriptorSetLayoutBinding){i % 5, type, 1, VK_SHADER_STAGE_ALL, NULL};
+    VkDescriptorSetLayoutBinding bindings[7];
+    for (unsigned i = 0; i < bindings0; i++) {
+        VkDescriptorType type = i ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : first;
+        bindings[i] = (VkDescriptorSetLayoutBinding){i, type, 1, VK_SHADER_STAGE_ALL, NULL};
     }
+    bindings[bindings0] = (VkDescriptorSetLayoutBinding){0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_ALL, NULL};
     VkDescriptorSetLayout layouts[2];
     for (int i = 0; i < 2; i++) {
         VkDescriptorSetLayoutCreateInfo info = {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            .bindingCount = i ? 1 : 5, .pBindings = bindings + i * 5,
+            .bindingCount = i ? 1 : bindings0, .pBindings = bindings + i * bindings0,
         };
         VK(vkCreateDescriptorSetLayout(device, &info, NULL, &layouts[i]));
     }
@@ -180,9 +186,10 @@ int main(int argc, char **argv)
     VK(vkAllocateDescriptorSets(device, &allocate, sets));
     VkPushConstantRange push = {VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(float)};
     if (vram) push = (VkPushConstantRange){VK_SHADER_STAGE_COMPUTE_BIT, 0, 6 * sizeof(int32_t)};
+    if (upscale) push = (VkPushConstantRange){VK_SHADER_STAGE_COMPUTE_BIT, 0, 3 * sizeof(uint32_t)};
     VkPipelineLayoutCreateInfo pipeline_info = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 2, .pSetLayouts = layouts,
-        .pushConstantRangeCount = draw || vram, .pPushConstantRanges = &push,
+        .pushConstantRangeCount = draw || vram || upscale, .pPushConstantRanges = &push,
     };
     VK(vkCreatePipelineLayout(device, &pipeline_info, NULL, &layout));
     VkCommandPool commands;
