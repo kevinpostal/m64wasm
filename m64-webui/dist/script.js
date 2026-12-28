@@ -10,7 +10,7 @@ class MyClass {
         this.romDbPromise = null;
         this.romStorageRequested = false;
         this.romLoadInProgress = false;
-        this.romLibraryVisible = false;
+        this.soloPaused = false;
         this.mobileMode = false;
         this.iosMode = false;
         this.iosVersion = 0;
@@ -151,6 +151,7 @@ class MyClass {
 
         this.setupDragDropRom();
         this.detectMobile();
+        this.setupSoloPlayback();
         this.setupLogin();
         this.createDB();
         this.refreshRomLibrary();
@@ -249,6 +250,76 @@ class MyClass {
             this.mobileMode = false;
     }
 
+    setupSoloPlayback() {
+        this.pauseButtons = document.querySelectorAll(
+            '#focusPause, #focusMobilePause');
+        const toggle = () => this.syncSoloPlayback(!this.soloPaused);
+        for (const button of this.pauseButtons)
+            button.addEventListener('click', toggle);
+        document.getElementById('focusResume').addEventListener(
+            'click', () => this.syncSoloPlayback(false));
+        window.addEventListener('keydown', (event) => {
+            if (event.key !== 'Escape' || event.repeat || event.defaultPrevented ||
+                event.isComposing || event.ctrlKey || event.metaKey ||
+                event.altKey || event.shiftKey)
+                return;
+            if (document.querySelector('dialog[open]')) {
+                // Preserve native Escape dismissal before SDL can cancel it.
+                event.stopImmediatePropagation();
+                return;
+            }
+            if (this.rivetsData.beforeEmulatorStarted || this.romLoadInProgress ||
+                this.netplay.transport || this.netplay.netplayEnabled ||
+                this.netplay.panelVisible || document.pointerLockElement ||
+                document.fullscreenElement || document.webkitFullscreenElement ||
+                event.target.isContentEditable ||
+                event.target.matches?.('input, textarea, select') ||
+                document.querySelector(
+                    'body.modal-open, .modal.show, .dropdown-menu.show, #romLoadingOverlay:not([hidden])'))
+                return;
+            const controller = this.rivetsData.inputController;
+            if (this.rivetsData.remapWait || controller.Remap_Check ||
+                Object.values(controller.KeyMappings).includes('Escape'))
+                return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            toggle();
+        }, true);
+        this.syncSoloPlayback();
+    }
+
+    // The room scheduler owns playback from transport setup through disconnect.
+    syncSoloPlayback(paused = this.soloPaused) {
+        const online = !!(this.netplay.transport || this.netplay.netplayEnabled);
+        const available = !this.rivetsData.beforeEmulatorStarted && !online;
+        paused = available && paused;
+        if (this.soloPaused !== paused) {
+            this.soloPaused = paused;
+            this.applyAudioGain();
+            if (paused) {
+                // Don't replay queued audio after a state load or ROM switch.
+                this.audioReadPosition = Module._neilGetAudioWritePosition();
+                this.setRemainingAudio(0);
+            }
+            if (this.mobileMode) {
+                if (paused)
+                    this.rivetsData.inputController.menuTouch();
+                else
+                    this.hideMobileMenu();
+            }
+        }
+        document.body.classList.toggle('focus-paused', paused);
+        document.getElementById('focusPaused').hidden = !paused;
+        const label = paused ? 'Resume' : 'Pause';
+        for (const button of this.pauseButtons) {
+            button.disabled = !available;
+            button.title = online ? 'Pause is unavailable during netplay' : label;
+            button.querySelector('.material-icons').textContent =
+                paused ? 'play_arrow' : 'pause';
+            button.querySelector('.focus-label').textContent = label;
+        }
+    }
+
     toggleDoubleSpeed(){
         if (this.rivetsData.doubleSpeed)
         {
@@ -265,6 +336,7 @@ class MyClass {
     beginRomLoad(message) {
         if (this.romLoadInProgress)
             return false;
+        this.hideRomLibrary();
         this.requestPersistentRomStorage();
         this.romLoadInProgress = true;
         this.rivetsData.lblError = '';
@@ -561,8 +633,7 @@ class MyClass {
                 sampleRate: 44100, //this number has to match what's in gui.cpp
             });
             this.gainNode = this.audioContext.createGain();
-            this.gainNode.gain.value =
-                this.normalizedVolume(this.rivetsData.volume) / 100;
+            this.applyAudioGain();
             this.gainNode.connect(this.audioContext.destination);
     
             //point at where the emulator is storing the audio buffer
@@ -610,6 +681,13 @@ class MyClass {
     //this method keeps getting called when it needs more audio
     //data to play so we just keep streaming it from the emulator
     AudioProcessRecurring(audioProcessingEvent){
+
+        // Audio-synced play advances the core here instead of in preMainLoop.
+        if (this.soloPaused) {
+            audioProcessingEvent.outputBuffer.getChannelData(0).fill(0);
+            audioProcessingEvent.outputBuffer.getChannelData(1).fill(0);
+            return;
+        }
 
         //I think this method is thread safe but just in case
         if (this.audioThreadLock || this.rivetsData.beforeEmulatorStarted)
@@ -845,40 +923,21 @@ class MyClass {
     }
 
     showRomLibrary() {
-        if (this.rivetsData.beforeEmulatorStarted)
-            return;
-        this.romLibraryVisible = true;
-        const heading = document.getElementById('romLibraryHeading');
-        const introduction = document.getElementById(
-            'romLibraryIntroduction');
-        const backRow = document.getElementById('romLibraryBackRow');
-        if (heading)
-            heading.textContent = 'Choose another game';
-        if (introduction)
-            introduction.textContent = this.netplay && this.netplay.transport &&
-                this.netplay.role !== 'host' ?
-                'You can browse this device’s ROMs, but only the room host can change the game.' :
-                'Choose a saved ROM or load another file from the toolbar.';
-        if (backRow)
-            backRow.hidden = false;
-        $('#canvasDiv').hide();
-        $('#emptyCanvasState').show();
+        document.getElementById('romLibrary').showModal();
         this.refreshRomLibrary();
     }
 
     hideRomLibrary() {
-        if (this.rivetsData.beforeEmulatorStarted)
-            return;
-        this.showEmulatorCanvas();
+        document.getElementById('romLibrary').close();
     }
 
     showEmulatorCanvas() {
-        this.romLibraryVisible = false;
-        const backRow = document.getElementById('romLibraryBackRow');
-        if (backRow)
-            backRow.hidden = true;
-        $('#emptyCanvasState').hide();
+        const title = this.netplay.displayGameName().replace(/_+/g, ' ');
+        for (const element of document.querySelectorAll('[data-focus-title]'))
+            element.textContent = title;
         $('#canvasDiv').show();
+        document.body.classList.add('focus-playing');
+        this.syncSoloPlayback(false);
     }
 
     uploadEepBrowse() {
@@ -1060,11 +1119,11 @@ class MyClass {
     }
 
     dragDropHighlight(e){
-        $('#dropArea').css({"background-color": "lightblue"});
+        e.currentTarget.classList.add('is-dragging');
     }
 
     dragDropUnHighlight(e){
-        $('#dropArea').css({"background-color": "inherit"});
+        e.currentTarget.classList.remove('is-dragging');
     }
 
     handleDrop(e){
@@ -1225,20 +1284,23 @@ class MyClass {
 
     toggleSaveStateManager(forceOpen, mode) {
         const manager = document.getElementById('saveStateManager');
-        const open = forceOpen === undefined ? manager.hidden : !!forceOpen;
-        manager.hidden = !open;
-        if (open) {
-            const create = document.getElementById('saveStateCreate');
-            if (create)
-                create.hidden = mode === 'load' ||
-                    !!this.rivetsData.beforeEmulatorStarted;
-            const title = document.getElementById('saveStateManagerTitle');
-            if (title)
-                title.textContent = mode === 'save' ? 'Save state' : 'Load state';
-            this.refreshManagedSaveStates();
-            if (mode === 'save' && !this.rivetsData.beforeEmulatorStarted)
-                setTimeout(() => document.getElementById('saveStateName').focus(), 0);
+        const open = forceOpen === undefined ? !manager.open : !!forceOpen;
+        if (!open) {
+            manager.close();
+            return;
         }
+        const create = document.getElementById('saveStateCreate');
+        if (create)
+            create.hidden = mode === 'load' ||
+                !!this.rivetsData.beforeEmulatorStarted;
+        const title = document.getElementById('saveStateManagerTitle');
+        if (title)
+            title.textContent = mode === 'save' ? 'Save state' : 'Load state';
+        if (!manager.open)
+            manager.showModal();
+        this.refreshManagedSaveStates();
+        if (mode === 'save' && !this.rivetsData.beforeEmulatorStarted)
+            document.getElementById('saveStateName').focus();
     }
 
     openSaveStateManager(mode) {
@@ -2171,11 +2233,11 @@ class MyClass {
     }
 
     zoomEmulator(change) {
-        this.zoomLevel = Math.max(.5, Math.min(2,
-            Math.round((this.zoomLevel + change) * 4) / 4));
-        const canvas = document.getElementById('canvas');
-        canvas.style.setProperty(
-            '--emulator-width', Math.round(640 * this.zoomLevel) + 'px');
+        this.zoomLevel = Math.max(.5, Math.min(1, this.zoomLevel + change));
+        document.getElementById('canvasDiv').style.setProperty(
+            '--emulator-size', (this.zoomLevel * 100) + '%');
+        document.getElementById('focusZoomIn').disabled = this.zoomLevel === 1;
+        document.getElementById('focusZoomOut').disabled = this.zoomLevel === .5;
     }
 
     zoomIn() {
@@ -2250,7 +2312,7 @@ class MyClass {
     }
 
     hideMobileMenu() {
-        if (this.mobileMode)
+        if (this.mobileMode && !this.soloPaused)
         {
             $("#mobileButtons").hide();
             $('#menuDiv').show();
@@ -2288,15 +2350,20 @@ class MyClass {
         this.rivetsData.volume = volume;
         this.rivetsData.volumeTemp = volume;
         localStorage.setItem('n64wasm-volume', String(volume));
+        this.applyAudioGain();
+        this.updateAudioOutputEnabled();
+    }
+
+    applyAudioGain() {
         if (this.gainNode) {
-            const gain = volume / 100;
+            const gain = this.soloPaused ? 0 :
+                this.normalizedVolume(this.rivetsData.volume) / 100;
             if (this.audioContext && this.gainNode.gain.setValueAtTime)
                 this.gainNode.gain.setValueAtTime(
                     gain, this.audioContext.currentTime);
             else
                 this.gainNode.gain.value = gain;
         }
-        this.updateAudioOutputEnabled();
     }
 
     updateAudioOutputEnabled() {
@@ -2771,6 +2838,8 @@ if (window.postLoad)
 
 window["Module"] = {
     onRuntimeInitialized: myClass.initModule,
+    // Emscripten skips the animation-frame iteration when this returns false.
+    preMainLoop: () => !myClass.soloPaused,
     canvas: document.getElementById('canvas'),
     print: (text) => myClass.processPrintStatement(text),
     // printErr: (text) => myClass.print(text)

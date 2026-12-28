@@ -6,7 +6,7 @@ m64wasm adds online multiplayer to the N64Wasm Nintendo 64 emulator. Two to four
 
 ## Play with friends
 
-Use **Load ROM** to open a game you provide, then choose how to connect in the netplay panel.
+Use **Load ROM** to open a game you provide, then open **Netplay** in the top right. You can also browse rooms before loading a game.
 
 - **Direct WebRTC** lets you click **Host Direct Game** and share an invite link. The host's browser coordinates the room and can send the ROM directly to guests.
 - **Online rooms** lets you browse open rooms, use **Quick Match**, or click **Create Room** and send an invite. Hosts can hide rooms, approve joins with **Do Not Disturb**, and choose whether to wait for every player slot to fill. Guests can use **Load & Join** when the game is available from their browser's local library, the catalog, or the relay's optional ROM cache.
@@ -34,7 +34,7 @@ Open `http://localhost:8000` and choose **Load ROM**. For dedicated relay develo
 cargo run --locked --release --manifest-path m64-netplayd/Cargo.toml
 ```
 
-The web UI defaults to `netplay.omegaware.ca`. To test against your own daemon, enter its TLS-enabled endpoint, such as `netplay.example/netplay`, in the **Netplay server** field. The netplay guide also covers rebuilding the emulator with Emscripten. [Daemon TLS setup](m64-netplayd/README.md#webtransport-deployment) · [Emulator build instructions](m64-webui/NETPLAY.md#build)
+The web UI defaults to `netplay.omegaware.ca`. To test against your own daemon, open **Netplay → Connection settings** and enter its TLS-enabled endpoint, such as `netplay.example/netplay`, in the **Netplay server** field. The netplay guide also covers rebuilding the emulator with Emscripten. [Daemon TLS setup](m64-netplayd/README.md#webtransport-deployment) · [Emulator build instructions](m64-webui/NETPLAY.md#build)
 
 ## Run tests
 

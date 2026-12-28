@@ -57,8 +57,9 @@ To host a direct game:
 
 1. Serve `dist/` over HTTPS. GitHub Pages supplies the secure context required
    by Web Crypto and WebRTC.
-2. Load the host's ROM, choose **Direct invitation (WebRTC)**, select the room
-   size and input delay, and click **Host Direct Game**.
+2. Load the host's ROM, open **Netplay**, choose **Direct WebRTC** and select
+   the room size. Adjust the input delay under **Connection settings** if
+   needed, then click **Host Direct Game**.
 3. Copy the generated private link to every guest. Its compact URL fragment
    contains a random room ID and signaling password. Fragments are not sent to
    the static web server, but Base64URL is encoding rather than encryption:
@@ -184,8 +185,8 @@ python3 -m http.server 8000 --directory m64-webui/dist
 To test multiplayer, use the following steps.
 
 1. Open `http://localhost:8000` in two to four windows or devices that
-   can reach both the HTTP server and relay. Open rooms are visible before a
-   ROM is loaded.
+   can reach both the HTTP server and relay. Choose **Netplay** to browse
+   rooms even before loading a ROM.
 2. Use **Load ROM** to select your own ROM, or click **Load & Join** on a
    listed room. A catalog ROM is loaded from its configured URL. A custom ROM
    is downloaded from the temporary relay cache when available.
@@ -238,7 +239,7 @@ To test multiplayer, use the following steps.
    slot. Initial delay frames are neutral; subsequent input is submitted for
    `current_frame + input_delay`.
 
-Once joined, the room browser is replaced by four side-by-side controller-port
+Once joined, the room browser is replaced by four controller-port
 cards showing slot, host/guest status, round-trip time, and jitter for every
 player, with unused ports marked open or closed by the room capacity. A host
 can move or swap players using
@@ -254,7 +255,7 @@ packet has not arrived; it does not mean that player needs to press a button.
 After an authoritative state repair, every peer discards the old timeline's
 queued input window and submits a fresh one. A revised packet for a frame that
 has not executed is adopted instead of being treated as a fatal room error.
-Leaving uses the toolbar's existing leave button twice; the second click
+To leave, open **Netplay** and use the leave button twice; the second click
 becomes available after a short safety delay and the prompt expires.
 
 Enable **Force arrow keys to analog stick directions** to make the physical
@@ -262,8 +263,11 @@ arrow keys submit full-strength N64 analog-stick input during netplay,
 independently of the normal keyboard remapping. The choice is saved in the
 browser.
 
-The in-game controls button opens the existing keyboard/gamepad remapper. The
-save-state button opens a compact manager for named, per-ROM snapshots. These
+During solo play, **Pause** or **Escape** pauses the emulator. Select
+**Resume** to continue. On touch devices, open the in-game menu to pause.
+Players cannot independently pause a synchronized match.
+**Controls** opens the keyboard/gamepad remapper. **Save states** opens a
+manager for named, per-ROM snapshots. These
 compressed snapshots use IndexedDB rather than `localStorage`, whose small
 quota cannot reliably hold N64 states; loading a local snapshot is disabled
 for netplay guests. A host can load one while connected, in which case it is
@@ -281,9 +285,9 @@ direct rooms transfer the replacement peer-to-peer.
 
 Every successfully verified ROM is retained locally in the browser's IndexedDB
 and looked up by SHA-256 or catalog URL before another download is attempted.
-Before emulation starts, cached games are shown as an **On this device**
-library in the emulator area and can be launched without downloading them
-again. The app requests persistent browser storage when supported. Private-browsing
+Choose **Game library** on the start screen or the current game title on
+desktop to reopen a cached game without downloading it again. The app requests
+persistent browser storage when supported. Private-browsing
 rules, user-cleared site data, and browser storage pressure can still remove
 this cache; the relay cache remains the fallback for the first load on another
 device.
