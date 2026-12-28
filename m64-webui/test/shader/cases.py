@@ -19,6 +19,23 @@ RESOLVE = pack('<24I',
     CANARY, 0x12345611, 0xa5a55612, 0x12a556a5,
     CANARY, 0x12345615, 0xa5a55616, 0x12a556a5)
 
+# Only a 4x2 rectangle in the 16x8 workgroup is inside the VI resolution.
+# Each texel is RGBA8_UINT; alpha is a 3-bit coverage value, not opacity.
+def scanout(top, bottom):
+    padding = b'\xa5' * (12 * 4)
+    return bytes.fromhex(top) + padding + bytes.fromhex(bottom) + padding + b'\xa5' * (6 * 16 * 4)
+
+
+EXTRACT = {
+    # 32-bit framebuffer wraps after four pixels. Ignore the low five alpha bits.
+    '8888': scanout('ff800003 00abff06 12345600 789abc01', 'ff800003 00abff06 12345600 789abc01'),
+    # Two hidden bits combine with the low pixel bit after the halfword swap.
+    '5551': scanout('f8f80001 00f8f804 f8000004 00f80001', '0000f806 f8f8f803 00000007 f800f802'),
+    'blank': scanout('00000000 ' * 4, '00000000 ' * 4),
+    # At 2x the first row alternates slices 3/2, the next 1/0. AA is disabled.
+    'scaled': scanout('33020007 22030007 33030007 22000007', '11020007 00abff07 11030007 12345607'),
+}
+
 RDP = 'm64-webui/code/src/mupen64plus-video-paraLLEl/parallel-rdp/parallel-rdp/shaders/'
 CASES = {
     'gles300': {
@@ -30,6 +47,7 @@ CASES = {
         'resolve': (RESOLVE, (RDP + 'masked_rdram_resolve.comp',)),
     },
     'vulkan-vi': {
+        **{f'extract-{mode}': (pixels, (RDP + 'extract_vram.comp',)) for mode, pixels in EXTRACT.items()},
         # Premultiply the RGB primaries by 1, 128/255 and 64/255; no residual alpha.
         'blend': (bytes.fromhex('ff000000 00800000 00004000 00000000'),
                   (RDP + 'fullscreen.vert', RDP + 'vi_blend_fields.frag')),

@@ -1,20 +1,14 @@
 #include "vk_fixture.h"
 
-struct Image {
-    VkImage handle;
-    VkImageView view;
-    VkDeviceMemory memory;
-};
-
 static const VkImageSubresourceRange color = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 static const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
 
-static struct Image image(VkImageUsageFlags usage)
+struct Image image(VkFormat format, VkExtent3D extent, VkImageUsageFlags usage)
 {
     struct Image img;
     VkImageCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = format,
-        .extent = {2, 2, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .usage = usage,
+        .extent = extent, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .usage = usage,
     };
     VK(vkCreateImage(device, &info, NULL, &img.handle));
     VkMemoryRequirements req;
@@ -32,14 +26,14 @@ static struct Image image(VkImageUsageFlags usage)
     return img;
 }
 
-static void destroy(struct Image img)
+void destroy(struct Image img)
 {
     vkDestroyImageView(device, img.view, NULL);
     vkDestroyImage(device, img.handle, NULL);
     vkFreeMemory(device, img.memory, NULL);
 }
 
-static void transition(struct Image img, VkImageLayout from, VkImageLayout to)
+void transition(struct Image img, VkImageLayout from, VkImageLayout to)
 {
     VkImageMemoryBarrier barrier = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .image = img.handle, .subresourceRange = color,
@@ -100,9 +94,10 @@ void graphics(const char *name, const char *vert, const char *frag, int probed)
     struct Buffer upload = buffer(sizeof(pixels)), readback = buffer(sizeof(pixels));
     struct Buffer vertices = buffer(3 * sizeof(uint32_t)), fragments = buffer(4 * sizeof(uint32_t));
     memcpy(upload.words, pixels, sizeof(pixels));
-    struct Image input = image(VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-    struct Image output = image(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {2, 2, 1}};
+    const VkExtent3D extent = {2, 2, 1};
+    struct Image input = image(format, extent, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    struct Image output = image(format, extent, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = extent};
     transition(input, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     vkCmdCopyBufferToImage(cmd, upload.handle, input.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
     transition(input, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);

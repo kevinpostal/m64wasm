@@ -11,7 +11,7 @@ from inventory import digest, git, load, MANIFEST
 ADAPTERS = {
     'web': ('istanbul',),
     'native': ('clang18', 'clang18-gles', 'clang18-thr', 'clang18-gles-thr',
-               'pure-interpreter', 'cached-interpreter'),
+               'pure-interpreter', 'cached-interpreter', 'cxd4-portable'),
     'isa': ('armv7-neon-elf', 'armv7-neon-macho', 'armv7-thumb-neon-elf', 'win64-nasm', 'win64-masm'),
     'php': ('xdebug',),
     'rust': ('llvm-branch',),

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -11,7 +12,13 @@ from collections import Counter
 from pathlib import Path
 
 
-def _targets(paths):
+CXD4 = "m64-webui/code/src/mupen64plus-rsp-cxd4/"
+
+
+def _targets(paths, variant):
+    if variant == "cxd4-portable":
+        # rsp.c is a single translation unit including all VU and SU sources.
+        return {"cxd4": CXD4 + "rsp.c"}
     units = [path for path in paths if path.endswith(".c")]
     targets = {Path(path).stem: path for path in units}
     if len(targets) != len(units):
@@ -29,7 +36,7 @@ def _tool(name):
 
 def collect(root: Path, out: Path, paths: list[str], variant: str):
     cpu = variant.endswith("-interpreter")
-    targets = {"interpreter": None} if cpu else _targets(paths)
+    targets = {"interpreter": None} if cpu else _targets(paths, variant)
     clang, profdata, cov = map(_tool, ("clang", "llvm-profdata", "llvm-cov"))
     with tempfile.TemporaryDirectory(prefix="m64-native-") as scratch:
         build = Path(scratch)
@@ -151,8 +158,12 @@ def _ast_sites(ast, source, path):
     # independent of the directory into which CI downloads the artifact.
     filename = ""
     for decl in ast["inner"]:
-        if "file" in decl.get("loc", {}):
-            filename = os.path.normpath(decl["loc"]["file"])
+        loc = decl.get("loc", {})
+        # CXD4 names its operations through macros defined in vu.h, but the
+        # bodies belong to the included .c files at the expansion sites.
+        loc = loc.get("expansionLoc", loc)
+        if "file" in loc:
+            filename = os.path.normpath(loc["file"])
         if decl["kind"] != "FunctionDecl" or not filename.endswith("/" + path):
             continue
         for body in decl.get("inner", []):
@@ -180,10 +191,66 @@ HEADER_TARGETS = {
 }
 
 
+# These register headers define only address masks and shifts. LLVM excludes
+# expansions from its file summary even when it emits raw segments for them.
+# Count each expansion separately so reads cannot cover an untested write.
+ADDRESS_HEADERS = {
+    "m64-webui/code/src/mupen64plus-core/src/pi/cart_rom.h": "cart_rom",
+    "m64-webui/code/src/mupen64plus-core/src/ri/rdram.h": "rdram",
+    "m64-webui/code/src/mupen64plus-core/src/ri/ri_controller.h": "ri_controller",
+}
+
+
+def _address_macros(source, consumer, file, data):
+    if file["branches"] or file["expansions"] or any(s["count"] for s in file["summary"].values()):
+        raise ValueError("Unexpected executable sites in address header")
+    definitions = {}
+    for number, line in enumerate(source.splitlines(), 1):
+        if not re.match(rb"\s*#\s*define\s+\w+\(", line):
+            continue
+        match = re.fullmatch(rb"#define (\w+)\(\w+\)\s+(\(\(\w+ & 0x[\da-f]+\)(?: >> \d+)?\))", line)
+        if not match:
+            raise ValueError("Unsupported address macro expression")
+        definitions[number] = (match[1], match.start(2), match.end(2))
+    expected = set()
+    for number, line in enumerate(consumer.splitlines(), 1):
+        for name, _, _ in definitions.values():
+            for call in re.finditer(rb"\b" + name + rb"(?=\()", line):
+                expected.add((number, call.start(), name))
+    points = []
+    totals = Counter()
+    for fn in data["functions"]:
+        for region in fn["regions"]:
+            line, col, end, stop = _span(region)
+            hits, index, _, kind = region[4:]
+            if kind != 0 or fn["filenames"][index] != file["filename"]:
+                continue
+            name, start, finish = definitions[line]
+            invocation, = [r for r in fn["regions"] if r[6:] == [index, 1]]
+            call, column, _, _ = _span(invocation)
+            site = (call, column, name)
+            if (not index or line != end or (col, stop) != (start, finish)
+                    or invocation[4] != hits or site not in expected):
+                raise ValueError("Inconsistent address macro expansion")
+            expected.remove(site)
+            totals[line] += hits
+            points.append([line, col, end, stop, f"{fn['name']}:{call}:{column}", hits])
+    segments = []
+    for number, (_, start, stop) in definitions.items():
+        segments.extend([[number, start + 1, totals[number], True, True, False],
+                         [number, stop + 1, 0, False, False, False]])
+    if not points or expected or set(totals) != set(definitions) or segments != file["segments"]:
+        raise ValueError("Missing or inconsistent address macro map")
+    return {"lines": points, "functions": [], "branches": [],
+            "na": {"functions": "Address expressions only; no LLVM function records",
+                   "branches": "Mask and shift expressions have no conditional operators"}}
+
+
 def normalize(root: Path, out: Path, paths: list[str], variant: str) -> dict:
     records = {}
     cpu = variant.endswith("-interpreter")
-    for target in (["interpreter"] if cpu else _targets(paths)):
+    targets = {} if cpu else _targets(paths, variant)
+    for target in (["interpreter"] if cpu else targets):
         report = json.loads((out / f"{target}.llvm.json").read_bytes())
         if report["type"] != "llvm.coverage.json.export" or report["version"] != "2.0.1":
             raise ValueError("Unsupported LLVM coverage export")
@@ -205,10 +272,18 @@ def normalize(root: Path, out: Path, paths: list[str], variant: str) -> dict:
             path = file["filename"].removeprefix("/source/")
             if path in HEADER_TARGETS and target != HEADER_TARGETS[path]:
                 continue
+            if path in ADDRESS_HEADERS and target == ADDRESS_HEADERS[path]:
+                records[path] = _address_macros((root / path).read_bytes(),
+                                                (root / targets[target]).read_bytes(), file, data)
+                continue
             if path.endswith(".h") and not file["summary"]["lines"]["count"] and not file["branches"]:
                 continue
             if path not in paths or path in records:
                 raise ValueError(f"Unexpected native file or shared map: {path}")
+            if target == "cxd4" and path == CXD4 + "su.c":
+                records[path] = {"unmeasured": "CXD4 SU dispatch contains branch-bearing macro "
+                                 "expansions outside the file branch table"}
+                continue
             if any(expansion["branches"] for expansion in file["expansions"]):
                 raise ValueError(f"Unmapped macro decision in {path}")
             source = (root / path).read_bytes()

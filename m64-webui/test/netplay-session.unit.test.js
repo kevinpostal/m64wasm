@@ -2,11 +2,13 @@
 
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
+const { readFileSync } = require('node:fs');
 const test = require('node:test');
 const { createDOM, loadScript } = require('../../tools/coverage/web-loader.cjs');
 const { N64Netplay } = require('../dist/netplay');
 const { N64DedicatedNetplayTransport: Dedicated } = require('../dist/netplay-dedicated');
 
+const drawerStyles = readFileSync(require.resolve('../dist/focus-netplay.css'), 'utf8');
 const hash = '0123456789abcdef';
 const otherHash = '1111111111111111';
 const rom = Uint8Array.of(0x80, 0x37, 0x12, 0x40);
@@ -35,11 +37,19 @@ class Peer {
     updateRom(offer, bytes) { this.updated = { offer, bytes }; }
 }
 
-function fixture(t, { mobile = false, invite, directInvite } = {}) {
+function fixture(t, { mobile = false, invite, directInvite, fragment } = {}) {
     const { window } = createDOM();
     const { document, localStorage, sessionStorage, location, history } = window;
+    if (fragment) history.replaceState(null, '', fragment);
     const el = id => document.getElementById('netplay' + id);
     t.after(() => window.close());
+    // jsdom does not fetch the stylesheet that exposes the drawer's close button.
+    const style = document.createElement('style');
+    style.textContent = drawerStyles;
+    document.head.append(style);
+    document.getElementById('topPanel').style.removeProperty('display');
+    const overlay = document.getElementById('romLoadingOverlay');
+    const dismiss = document.getElementById('romLoadingDismiss');
     localStorage.setItem('n64wasm-netplay-player-name', 'Link_1');
     const diagnostics = [];
     for (const level of ['debug', 'log', 'warn', 'error'])
@@ -53,7 +63,7 @@ function fixture(t, { mobile = false, invite, directInvite } = {}) {
         static normalizeServerUrl = Dedicated.normalizeServerUrl.bind(Dedicated);
         static displayServerUrl = Dedicated.displayServerUrl.bind(Dedicated);
         static invitationUrl = Dedicated.invitationUrl.bind(Dedicated);
-        static parseInvite() { return invite; }
+        static parseInvite(location) { return invite ?? Dedicated.parseInvite(location); }
         constructor(endpoint) {
             super();
             if (!Dedicated.normalizeServerUrl(endpoint)) throw new Error('Invalid endpoint');
@@ -71,9 +81,20 @@ function fixture(t, { mobile = false, invite, directInvite } = {}) {
         rivetsData: { settings: { NETPLAY_SERVERLESS_MODULE_URL: 'https://unit.invalid/direct' },
             cheats: [], inputController: {}, showDiagnostics: true },
         mobileMode: mobile, rom_name: 'games/Demo.z64',
-        beginLoadingStatus: (...args) => loading.push(args),
-        completeLoadingStatus: () => loading.push('done'),
-        failLoadingStatus: (...args) => failures.push(args),
+        beginLoadingStatus(...args) {
+            overlay.hidden = false;
+            dismiss.hidden = true;
+            loading.push(args);
+        },
+        completeLoadingStatus() {
+            overlay.hidden = true;
+            loading.push('done');
+        },
+        failLoadingStatus(...args) {
+            overlay.hidden = false;
+            dismiss.hidden = false;
+            failures.push(args);
+        },
         beginRomLoad() { this.romLoadInProgress = true; return true; },
         finishRomLoadControls() { this.romLoadInProgress = false; },
         getCachedRomBySourceUrl: async () => null,
@@ -139,7 +160,7 @@ function fixture(t, { mobile = false, invite, directInvite } = {}) {
         n.onEmulatorLoaded();
     };
     const animate = () => raf.shift()(performance.now());
-    return { n, app, el, load, animate, sockets, direct, tick, inject, loading, saves, loads,
+    return { n, app, el, load, animate, raf, sockets, direct, tick, inject, loading, saves, loads,
         failures, core, enabled, state, frames, ports, restores, diagnostics };
 }
 
@@ -174,6 +195,160 @@ function edit(el, value, type = 'change') {
     el.dispatchEvent(new window.Event(type, { bubbles: true }));
 }
 
+function press(target, key, options) {
+    const event = new window.KeyboardEvent('keydown', {
+        key, bubbles: true, cancelable: true, ...options
+    });
+    target.dispatchEvent(event);
+    return event.defaultPrevented;
+}
+
+test('a broken invitation returns focus to room discovery without rejoining on reload', t => {
+    const { el, failures, sockets } = fixture(t, { fragment: '#/invite/abc' });
+    assert.equal(failures[0][0], 'Invalid invitation');
+    const dismiss = document.getElementById('romLoadingDismiss');
+    assert.equal(document.activeElement, dismiss);
+    assert.equal(press(dismiss, 'Escape'), true);
+    assert.equal(location.hash, '');
+    assert.equal(document.activeElement, el('ClosePanel'));
+    assert.equal(sockets.length, 1);
+    el('Dock').click();
+    assert.equal(el('Dock').hidden, true);
+    dismiss.click();
+    assert.equal(el('Dock').hidden, true);
+});
+
+test('dismissing a legacy invitation leaves a newer navigation fragment intact', t => {
+    const { failures } = fixture(t, { fragment: '#netplay=dedicated' });
+    assert.equal(failures[0][0], 'Invalid invitation');
+    history.replaceState(null, '', '#settings');
+    document.getElementById('romLoadingDismiss').click();
+    assert.equal(location.hash, '#settings');
+});
+
+test('Tab wraps visible panel controls in both directions; Escape respects composition', t => {
+    const { n, el } = fixture(t);
+    const open = document.getElementById('focusNetplay');
+    const first = el('ClosePanel');
+    const last = el('Mode');
+    // jsdom has no layout engine. Supply only the visible control rectangles.
+    for (const element of [open, first, last])
+        t.mock.method(element, 'getClientRects', () => [new window.DOMRect(0, 0, 80, 32)]);
+    assert.equal(press(open, 'Escape'), false);
+    open.click();
+    assert.equal(document.activeElement, first);
+    assert.equal(press(first, 'Tab'), false);
+    assert.equal(press(first, 'Tab', { shiftKey: true }), true);
+    assert.equal(document.activeElement, last);
+    assert.equal(press(last, 'Tab'), true);
+    assert.equal(document.activeElement, first);
+    open.focus();
+    assert.equal(press(open, 'Tab'), true);
+    assert.equal(document.activeElement, first);
+    assert.equal(press(first, 'Escape', { isComposing: true }), false);
+    assert.equal(n.panelVisible, true);
+    assert.equal(press(first, 'Escape'), true);
+    assert.equal(n.panelVisible, false);
+    assert.equal(document.activeElement, open);
+});
+
+test('Enter refreshes the relay or joins the typed room; Escape cancels only an active join', async t => {
+    const { n, el, load, sockets, failures } = fixture(t);
+    await load();
+    n.showPanel();
+    const server = el('ServerUrl');
+    const id = el('RoomId');
+    server.closest('details').open = true;
+    id.closest('details').open = true;
+    server.value = 'second.invalid/netplay';
+    press(server, 'n');
+    assert.equal(sockets.length, 1);
+    const oldClose = sockets[0].onclose;
+    press(server, 'Enter');
+    assert.equal(sockets[0].readyState, 3);
+    const list = sockets.at(-1);
+    assert.equal(list.endpoint, 'https://second.invalid/netplay');
+    oldClose();
+    list.open();
+    assert.equal(list.messages('room_list_request').length, 1);
+    list.receive('room_list', { rooms: [] });
+    assert.match(el('RoomList').textContent, /Quick Match/);
+    id.value = String(room);
+    press(id, '7');
+    assert.equal(n.transport, null);
+    press(id, 'Enter');
+    await Promise.resolve();
+    assert.equal(list.readyState, 3);
+    const peer = n.transport;
+    peer.open();
+    assert.equal(peer.sent[0].room, room);
+    const cancel = document.getElementById('romLoadingCancel');
+    t.mock.method(cancel, 'getClientRects', () => [new window.DOMRect(0, 0, 80, 32)]);
+    assert.equal(press(cancel, 'Tab'), true);
+    assert.equal(document.activeElement, cancel);
+    assert.equal(press(cancel, 'Escape'), true);
+    assert.equal(peer.readyState, 3);
+    assert.equal(el('Dock').hidden, false);
+    n.cancelJoin();
+    assert.deepEqual(failures, []);
+    assert.equal(n.room, null);
+});
+
+test('room refresh follows the focused room across reordering and locks the list while joining', async t => {
+    const { n, el, load, sockets } = fixture(t);
+    await load();
+    n.showPanel();
+    const list = sockets[0];
+    list.open();
+    const entry = { room, players: 1, max_players: 2, rom_hash: romHash };
+    const join = () => el('RoomList').querySelector(`[data-netplay-room="${room}"]`);
+    list.receive('room_list', { rooms: [entry] });
+    join().focus();
+    list.receive('room_list', { rooms: [{ ...entry, room: 2 }, entry] });
+    assert.equal(document.activeElement, join());
+    await n.connectDedicated('client', room);
+    assert.equal(join().disabled, true);
+    const peer = n.transport;
+    peer.open();
+    peer.receive('room_join', { room, role: 'client', player: 2, player_slots: [1, 2],
+        room_name: 'Coop', wait_for_full: true, max_players: 4 });
+    n.renderRoomList([entry]);
+    assert.equal(join().disabled, true);
+    assert.match(n.connectionStatsText(), /Room: Coop/);
+    n.disconnect(true);
+    assert.equal(join().disabled, false);
+});
+
+test('an interrupted match stays paused without polling the room browser again', async t => {
+    const { n, peer, sockets, tick, el } = await running(t, 'client');
+    n.showPanel();
+    peer.onclose({ code: 1006 });
+    const list = sockets.at(-1);
+    list.open();
+    list.receive('room_list', { rooms: [] });
+    tick(5000);
+    assert.equal(list.messages('room_list_request').length, 1);
+    assert.equal(n.state, 'paused');
+    assert.equal(el('Disconnect').disabled, false);
+});
+
+test('a guest waiting for the last slot leaves the join overlay and can manage the lobby', async t => {
+    const { n, el, load, tick, failures, loading } = fixture(t);
+    await load();
+    await n.connectDedicated('client', room);
+    const peer = n.transport;
+    peer.open();
+    peer.receive('room_join', { room, player: 2, role: 'client', player_slots: [1, 2],
+        max_players: 3, wait_for_full: true, status: 'lobby' });
+    assert.equal(loading.at(-1), 'done');
+    assert.equal(document.activeElement, el('ClosePanel'));
+    assert.match(el('LobbyHint').textContent, /1 more player/);
+    tick(45001);
+    assert.equal(n.state, 'lobby');
+    assert.equal(peer.readyState, 1);
+    assert.deepEqual(failures, []);
+});
+
 test('the browser script initializes the panel from saved preferences without an installed transport', t => {
     const dom = createDOM();
     const w = dom.window;
@@ -185,6 +360,15 @@ test('the browser script initializes the panel from saved preferences without an
     loadScript(dom, 'm64-webui/dist/netplay.js');
     const n = new w.N64Netplay({ rivetsData: {} });
     assert.equal(n.mode, 'serverless');
+    assert.equal(n.directConfiguration().moduleUrl, '');
+    n.beginJoinProgress('Joining');
+    n.updateJoinProgress('Waiting for host', '', 50);
+    assert.equal(w.document.getElementById('romLoadingCancel').hidden, false);
+    n.completeJoinProgress();
+    assert.equal(w.document.getElementById('romLoadingCancel').hidden, true);
+    n.beginJoinProgress('Retrying');
+    n.failJoinProgress('Host unavailable');
+    assert.equal(w.document.getElementById('romLoadingCancel').hidden, true);
     assert.equal(w.document.getElementById('netplayMaxPlayers').value, '4');
     assert.equal(w.document.getElementById('netplayRoomName').value, 'Saved');
     assert.match(n.playerName, /^Player_/);
@@ -305,6 +489,7 @@ test('room controls debounce edits, reject excluded slots and publish only valid
 
 test('roster edits stay local until saved; keys do not leak to the game', async t => {
     const { n, peer, el, inject } = await lobby(t);
+    n.showPanel();
     const warnings = [];
     inject('toastr', { error: text => warnings.push(text) });
     const roster = el('PlayerRoster');
@@ -326,6 +511,8 @@ test('roster edits stay local until saved; keys do not leak to the game', async 
         new window.KeyboardEvent(type, { key: name, bubbles: true, cancelable: true }));
     key(el('RoomName'), 'A');
     const field = editor();
+    peer.receive('quality_report', { player: 2, rtt_ms: 15, jitter_ms: 1 });
+    assert.equal(document.activeElement, field);
     field.value = '<guest>';
     key(field, 'A');
     key(field, 'A', 'keyup');
@@ -334,6 +521,7 @@ test('roster edits stay local until saved; keys do not leak to the game', async 
     assert.match(warnings[0], /Player names/);
     assert.deepEqual(peer.messages('player_settings'), []);
     key(field, 'Escape');
+    assert.equal(n.panelVisible, true);
     assert.equal(n.playerName, 'Link_1');
     editor().value = 'discard';
     roster.querySelector('[data-cancel-player-name]').click();
@@ -388,9 +576,15 @@ test('leave confirmation expires and a second deliberate click restores local pl
     assert.equal(leave.disabled, true);
     tick(4351);
     assert.equal(leave.getAttribute('aria-label'), 'Leave game');
+    n.showPanel();
+    leave.focus();
     leave.click();
+    // Browsers can drop focus to the body when the button becomes disabled.
+    leave.blur();
     tick(650);
+    assert.equal(document.activeElement, leave);
     leave.click();
+    assert.equal(document.activeElement, el('ClosePanel'));
     assert.equal(peer.readyState, 3);
     assert.deepEqual(enabled, [1, 0]);
     assert.equal(n.state, 'idle');
@@ -430,6 +624,36 @@ test('an invitation requests only the selected room and a missing room ends the 
     assert.equal(n.pendingDedicatedInvite, null);
     assert.match(el('InviteStatus').textContent, /no longer joinable/);
     assert.equal(n.joinProgressActive, false);
+});
+
+test('join failure details are reported once, even when cancellation follows the failure', t => {
+    const { n, failures } = fixture(t);
+    n.beginJoinProgress('Loading');
+    n.failJoinProgress('Unavailable', 'The host left the room.');
+    n.cancelPendingRomJoin();
+    n.failJoinProgress('Cancelled');
+    assert.deepEqual(failures, [['Could not join the match', 'Unavailable', 'The host left the room.']]);
+    assert.equal(document.activeElement, document.getElementById('romLoadingDismiss'));
+});
+
+test('a failed invitation lookup reports an error instead of polling the relay', t => {
+    const invite = { room, endpoint: 'unit.invalid/netplay', serverUrl: 'https://unit.invalid/netplay' };
+    const { n, tick, sockets, failures } = fixture(t, { invite });
+    tick(1);
+    sockets[0].open();
+    tick(5000);
+    assert.match(failures[0][1], /request timed out/);
+    assert.equal(sockets[0].readyState, 3);
+    tick(10000);
+    assert.equal(sockets.length, 1);
+    document.getElementById('romLoadingDismiss').click();
+    n.joinDedicatedInvitation(invite);
+    const next = sockets.at(-1);
+    next.open();
+    next.close();
+    next.onclose();
+    assert.match(failures[1][1], /closed the connection before finding/);
+    assert.equal(n.state, 'idle');
 });
 
 test('room validation and direct host setup fail before any offer is published', async t => {
@@ -491,6 +715,9 @@ test('room ROM changes fail closed when verification, upload or direct-transfer 
 
 test('a shared ROM switch stays paused until every current player confirms the same ROM', async t => {
     const { n, peer, app, inject, loads } = await running(t);
+    peer.receive('rom_ready', { player: 2, rom_hash: '' });
+    assert.equal(n.state, 'running');
+    assert.deepEqual(peer.messages('room_restart'), []);
     const replacement = Uint8Array.of(4, 3, 2, 1);
     const newHash = digest(replacement);
     const uploads = [];
@@ -585,11 +812,24 @@ test('direct hosting advertises only secure signaling endpoints and tracks trans
     n.transport.receive('room_join', { room: 1, role: 'host', player: 1, player_slots: [1] });
     n.updateRoomSettings();
     assert.equal(n.transport.sent.at(-1).hidden, true);
-    await n.changeRoomRom(rom, 'Demo.z64');
+    await n.changeRoomRom(rom);
+    assert.equal(n.transport.updated.offer.file_name, 'game.z64');
     assert.equal(n.transport.updated.offer.rom_hash, romHash);
     assert.equal(n.transport.updated.bytes, rom);
     n.disconnect(true);
     assert.match(el('DirectDiagnostics').textContent, /closed/);
+});
+
+test('a failed direct offer update does not publish the replacement to the room', async t => {
+    const { n, load, failures } = fixture(t);
+    await load();
+    await n.startDirectHost();
+    const peer = n.transport;
+    peer.receive('room_join', { room: 1, role: 'host', player: 1, player_slots: [1, 2] });
+    peer.updateRom = () => { throw new window.DOMException('', 'QuotaExceededError'); };
+    await n.changeRoomRom(Uint8Array.of(1, 2), 'New.z64');
+    assert.match(failures[0], /Could not change the room ROM: QuotaExceededError/);
+    assert.deepEqual(peer.messages('room_rom_change'), []);
 });
 
 test('a direct client defers attaching until the transferred ROM and emulator are ready', async t => {
@@ -604,6 +844,8 @@ test('a direct client defers attaching until the transferred ROM and emulator ar
     client.onsignalingstatus({ stage: 'searching', online: true, relays_total: 1,
         relays_open: 1, relays_connecting: 0, elapsed_ms: 500 });
     assert.match(el('DirectDiagnostics').textContent, /1\/1 relays online · 0s/);
+    client.onsignalingstatus({ stage: 'peer_connected', online: true });
+    assert.equal(loading.at(-1)[1], 'Direct connection established.');
     client.ontransferprogress({ direction: 'receive', kind: 'rom', progress: 0 });
     assert.match(el('DirectStatus').textContent, /0%/);
     for (const [stage, label] of [['searching', /searching/], ['webrtc_failed', /WebRTC failed/],
@@ -627,6 +869,8 @@ test('a direct client defers attaching until the transferred ROM and emulator ar
     assert.equal(app.romSource, 'direct-peer');
     assert.deepEqual(loads, [rom]);
     assert.equal(n.transport, null);
+    assert.equal(press(document.body, 'Escape'), true);
+    assert.equal(peer.readyState, 1);
     await n.prepareCompatibility(rom);
     n.onEmulatorLoaded();
     await Promise.resolve();
@@ -777,6 +1021,132 @@ test('direct replacement checks metadata and transfer availability before loadin
     assert.deepEqual(loads, []);
 });
 
+test('signaling permission failures without a message include the browser error name', async t => {
+    const { n, app, direct, failures, load } = fixture(t);
+    await load();
+    const denied = () => Promise.reject(new window.DOMException('', 'NotAllowedError'));
+    direct.createHost = denied;
+    direct.createClient = denied;
+    await n.startDirectHost();
+    assert.match(app.rivetsData.lblError, /create the direct room: NotAllowedError/);
+    await n.joinDirectInvitation(invitation);
+    assert.match(failures.at(-1)[1], /join the direct invitation: NotAllowedError/);
+    assert.equal(n.transport, null);
+});
+
+test('a runtime abort while replacing a game never acknowledges the new ROM', async t => {
+    const { n, app, failures, load } = fixture(t);
+    await load();
+    app.LoadEmulator = () => Promise.reject('runtime aborted');
+    for (const mode of ['dedicated', 'serverless']) {
+        const peer = new Peer(mode);
+        n.beginTransportSession('client', peer, room);
+        peer.open();
+        peer.receive('room_join', { room, player: 2, role: 'client', player_slots: [1, 2] });
+        app.getCachedRomByHash = async () => mode === 'dedicated' ? { bytes: rom } : null;
+        await n.onRoomRomChange(offer);
+        if (mode === 'serverless') {
+            assert.equal(peer.requested, true);
+            await n.handleDirectRom(peer, rom, offer);
+        }
+        assert.match(failures.pop(), /Could not load the room’s new game: runtime aborted/);
+        assert.deepEqual(peer.messages('rom_ready'), []);
+        n.disconnect(true);
+    }
+});
+
+test('late direct callbacks and cache hits cannot disturb a replacement invitation', async t => {
+    const { n, direct, app, loads, loading, el, failures } = fixture(t);
+    const cache = Promise.withResolvers();
+    app.getCachedRomByHash = () => cache.promise;
+    await n.joinDirectInvitation(invitation);
+    const first = direct.client;
+    const pending = first.onromoffer(offer);
+    await Promise.resolve();
+    document.getElementById('romLoadingCancel').click();
+    await n.joinDirectInvitation({ ...invitation, roomId: 'replacement' });
+    const peer = n.pendingDirectTransport;
+    const progress = loading.at(-1);
+    const status = el('DirectStatus').textContent;
+    const diagnostics = el('DirectDiagnostics').textContent;
+    first.onstatus('obsolete');
+    first.onsignalingstatus({ stage: 'peer_connected' });
+    first.ontransferprogress({ kind: 'rom', direction: 'receive', progress: 1 });
+    first.onerror({ error: new Error('obsolete') });
+    cache.resolve({ bytes: rom });
+    await pending;
+    assert.deepEqual(loads, []);
+    assert.deepEqual(failures, []);
+    assert.equal(loading.at(-1), progress);
+    assert.equal(el('DirectStatus').textContent, status);
+    assert.equal(el('DirectDiagnostics').textContent, diagnostics);
+    assert.equal(n.pendingDirectTransport, peer);
+    assert.equal(peer.readyState, 1);
+});
+
+test('a failed direct connection or runtime initialization after cancellation stays silent', async t => {
+    const { n, app, direct, loads, failures } = fixture(t);
+    const connection = Promise.withResolvers();
+    const createClient = direct.createClient;
+    direct.createClient = () => connection.promise;
+    const pending = n.joinDirectInvitation(invitation);
+    n.disconnect(true);
+    connection.reject(new Error('signaling closed'));
+    await pending;
+    direct.createClient = createClient;
+    const ready = Promise.withResolvers();
+    app.waitForModuleReady = () => ready.promise;
+    await n.joinDirectInvitation(invitation);
+    await direct.client.onromoffer(offer);
+    const receiving = direct.client.onrom(rom, offer);
+    n.disconnect(true);
+    ready.reject(new Error('module stopped'));
+    await receiving;
+    assert.deepEqual(failures, []);
+    assert.deepEqual(loads, []);
+    assert.equal(n.state, 'idle');
+    assert.equal(app.romLoadInProgress, false);
+});
+
+test('unsolicited direct ROM data closes the peer before any game boots', async t => {
+    const { n, direct, failures, loads } = fixture(t);
+    await n.joinDirectInvitation(invitation);
+    const peer = n.pendingDirectTransport;
+    await direct.client.onrom(rom, offer);
+    assert.equal(peer.readyState, 3);
+    assert.deepEqual(loads, []);
+    assert.match(failures.at(-1), /transfer was invalid/);
+});
+
+test('a late bootstrap error after losing a direct lobby cannot replace the disconnect status', async t => {
+    const { n, direct, load, failures, el } = fixture(t);
+    await load();
+    await n.joinDirectInvitation(invitation);
+    await direct.client.onromoffer(offer);
+    const peer = n.transport;
+    peer.receive('room_join', { room: 1, role: 'client', player: 2, player_slots: [1, 2],
+        status: 'lobby', wait_for_full: true, max_players: 3 });
+    peer.close();
+    peer.onclose({ code: 1006 });
+    const status = el('Status').textContent;
+    direct.client.onerror({ error: new Error('ICE failed') });
+    assert.equal(el('Status').textContent, status);
+    assert.equal(n.state, 'idle');
+    assert.deepEqual(failures, []);
+});
+
+test('an emulator abort during direct transfer closes the peer and preserves the runtime reason', async t => {
+    const { n, app, direct, failures } = fixture(t);
+    app.LoadEmulator = () => Promise.reject('runtime aborted');
+    await n.joinDirectInvitation(invitation);
+    const peer = n.pendingDirectTransport;
+    await direct.client.onromoffer(offer);
+    await direct.client.onrom(rom, offer);
+    assert.equal(peer.readyState, 3);
+    assert.equal(n.transport, null);
+    assert.match(failures[0], /Could not load the direct host ROM: runtime aborted/);
+});
+
 test('a cached direct offer times out cleanly when the emulator never initializes', async t => {
     const { n, app, direct, failures, loads, tick } = fixture(t);
     app.rivetsData.moduleInitializing = true;
@@ -794,6 +1164,26 @@ test('a cached direct offer times out cleanly when the emulator never initialize
     assert.deepEqual(loads, []);
 });
 
+test('direct bootstrap errors without a browser diagnostic still offer a dedicated alternative', async t => {
+    const { n, direct, failures } = fixture(t);
+    await n.joinDirectInvitation(invitation);
+    direct.client.onerror(new window.Event('error'));
+    assert.match(failures[0][1], /no direct path could be established\. Use dedicated netplay/);
+    assert.equal(n.state, 'idle');
+});
+
+test('a direct host cannot attach with a missing offer or missing ROM metadata', async t => {
+    const { n, direct, failures, loads } = fixture(t);
+    await n.joinDirectInvitation(invitation);
+    await direct.client.onromoffer(null);
+    assert.match(failures[0][1], /invalid game metadata/);
+    await n.joinDirectInvitation(invitation);
+    await direct.client.onromoffer(offer);
+    await direct.client.onrom(rom, null);
+    assert.match(failures[1], /transfer was invalid/);
+    assert.deepEqual(loads, []);
+});
+
 test('direct bootstrap failures include network details and clear outstanding offers', async t => {
     const { n, direct, failures } = fixture(t);
     await n.joinDirectInvitation(invitation);
@@ -802,6 +1192,32 @@ test('direct bootstrap failures include network details and clear outstanding of
     assert.equal(peer.readyState, 3);
     assert.equal(n.pendingDirectTransport, null);
     assert.match(failures.at(-1)[1], /no route.*dedicated/);
+});
+
+test('a direct host transfers the verified state once without a dedicated relay preface', async t => {
+    const { n, app, direct, load, state, restores } = fixture(t);
+    app.rom_name = '';
+    await load();
+    await n.startDirectHost();
+    assert.equal(direct.host.romOffer.game_name, 'Loaded game');
+    assert.equal(direct.host.romOffer.file_name, 'game.z64');
+    const peer = n.transport;
+    peer.receive('room_join', { room: 1, role: 'host', player: 1, player_slots: [1, 2] });
+    peer.receive('room_started', { room: 1, player_slots: [1, 2] });
+    compatible(peer, 2);
+    compatible(peer, 2);
+    await Promise.resolve();
+    assert.deepEqual(restores, [state.length]);
+    assert.deepEqual(peer.messages('state_transfer_start'), []);
+    assert.equal(peer.messages('peer_ready').length, 1);
+    const packet = peer.sent.at(-1);
+    assert.deepEqual(packet.subarray(24), state);
+    peer.receive('checkpoint_ready', { player: 2, frame: 0, hash });
+    assert.equal(n.deltaBaseReady(), true);
+    assert.deepEqual(peer.messages('resume'), []);
+    peer.receive('peer_ready', { phase: 'initial_state_loaded', player: 2, frame: 0, hash });
+    assert.equal(n.state, 'running');
+    assert.equal(peer.messages('resume').length, 1);
 });
 
 test('direct mode never starts a dedicated upload or room refresh, even after an emulator reload', async t => {
@@ -817,6 +1233,29 @@ test('direct mode never starts a dedicated upload or room refresh, even after an
     assert.equal(n.panelVisible, false);
     n.onEmulatorReplaced();
     assert.equal(el('GameName').textContent, 'Demo');
+});
+
+test('a second emulator load refreshes game metadata without starting a second animation loop', async t => {
+    const { app, load, el, raf } = fixture(t);
+    await load();
+    assert.equal(el('GameName').textContent, 'Demo');
+    app.rom_name = '.z64';
+    await load();
+    assert.equal(el('GameName').textContent, 'Loaded game');
+    assert.equal(raf.length, 1);
+});
+
+test('a cache rejection without a server message identifies the HTTP failure', async t => {
+    const { n, load, inject, diagnostics } = fixture(t);
+    await load();
+    inject('fetch', async () => Response.json({}, { status: 413 }));
+    assert.equal(await n.beginRomCacheUpload(rom), false);
+    assert.ok(diagnostics.some(([, error]) => error?.message === 'HTTP 413'));
+    const next = rom.slice(1);
+    await n.prepareCompatibility(next);
+    globalThis.fetch = async () => Response.json({ error: 'quota exceeded' }, { status: 507 });
+    assert.equal(await n.beginRomCacheUpload(next), false);
+    assert.ok(diagnostics.some(([, error]) => error?.message === 'quota exceeded'));
 });
 
 test('failed browser ROM cache uploads are reported without preventing host creation', async t => {
@@ -859,8 +1298,10 @@ test('non-streaming responses and missing Web Crypto expose useful download and 
     });
     assert.deepEqual(await n.readRomDownload({ headers: new Headers({ 'content-length': 'unknown' }),
         body: binary }, 'Demo'), rom);
-    Object.defineProperty(window, 'crypto', { value: {} });
-    await assert.rejects(n.sha256(rom), /SHA-256 is unavailable/);
+    for (const crypto of [{}, undefined]) {
+        Object.defineProperty(window, 'crypto', { value: crypto, configurable: true });
+        await assert.rejects(n.sha256(rom), /SHA-256 is unavailable/);
+    }
 });
 
 test('a dedicated settings restart preserves its invite and rejects failed history replacement', async t => {
@@ -1162,6 +1603,8 @@ test('ROM downloads distinguish encoded length from the decoded stream size', as
     Object.defineProperty(cors, 'type', { value: 'cors' });
     assert.deepEqual(await n.readRomDownload(cors, 'Demo'), rom);
     await assert.rejects(n.readRomDownload(response(), 'Demo'), /server promised/);
+    await assert.rejects(n.readRomDownload(response({ 'content-encoding': 'identity' }), 'Demo'),
+        /server promised/);
 });
 
 test('a successful catalog handoff preserves the pending room until the emulator starts', async t => {
@@ -1200,6 +1643,38 @@ test('a verified cached ROM resumes a dedicated join and consumes the pending ro
     assert.equal(n.room, room);
     assert.equal(n.pendingRoomJoin, null);
     assert.equal(n.state, 'connecting');
+});
+
+test('a cancelled catalog lookup neither boots a cached game nor surfaces a late failure', async t => {
+    const { n, app, failures, loads } = fixture(t);
+    window.ROMLIST = [{ title: 'Demo', url: 'demo.z64' }];
+    for (const failure of [false, true]) {
+        const cache = Promise.withResolvers();
+        app.getCachedRomBySourceUrl = () => cache.promise;
+        const joining = n.joinAvailableRoom({ room, game_name: 'Demo' });
+        await Promise.resolve();
+        assert.equal(app.romLoadInProgress, true);
+        n.disconnect(true);
+        if (failure) cache.reject(new Error('cache closed'));
+        else cache.resolve({ bytes: rom });
+        await joining;
+        assert.equal(app.romLoadInProgress, false);
+    }
+    assert.deepEqual(loads, []);
+    assert.deepEqual(failures, []);
+});
+
+test('a room without a game title uses safe names for cached bytes and a helpful missing-ROM error', async t => {
+    const { n, app, failures, loads } = fixture(t);
+    await n.joinAvailableRoom({ room, game_name: 'Demo' });
+    assert.match(failures[0][1], /uses Demo/);
+    await n.joinAvailableRoom({ room });
+    assert.match(failures[1][1], /uses a custom ROM/);
+    app.getCachedRomByHash = async () => ({ bytes: rom });
+    await n.joinAvailableRoom({ room, rom_hash: romHash });
+    assert.deepEqual(loads, [rom]);
+    assert.equal(app.rom_name, 'netplay-game.z64');
+    assert.equal(app.rom_display_name, 'Netplay game');
 });
 
 test('disconnect during cached ROM lookup or a pending fetch prevents a stale launch', async t => {
@@ -1437,7 +1912,12 @@ test('losing a lobby resumes local play but losing a running match keeps the emu
     edit(el('RoomName'), 'Guest', 'input');
     n.updateRoomSettings();
     assert.deepEqual(peer.messages('room_settings'), []);
+    const leave = el('Disconnect');
+    leave.click();
+    assert.equal(leave.disabled, true);
     peer.onclose({});
+    assert.equal(leave.disabled, false);
+    assert.equal(leave.getAttribute('aria-label'), 'Leave game');
     assert.equal(n.state, 'idle');
     assert.deepEqual(enabled, [1, 0]);
     const next = new Peer('serverless');
@@ -1507,6 +1987,32 @@ test('join approval and role transfer restrict decisions and slot swaps to the c
     n.movePlayer(1, 2);
     assert.match(n.app.rivetsData.lblError, /only be swapped/);
     assert.equal(peer.messages('player_move').length, 1);
+});
+
+test('roster refreshes retain keyboard focus until the selected request disappears', async t => {
+    const { n, peer, el } = await lobby(t, 'host', [1, 2, 3]);
+    n.showPanel();
+    const roster = el('PlayerRoster');
+    const action = () => roster.querySelector('[data-join-approved="false"]');
+    const editName = () => roster.querySelector('[data-edit-player-name]');
+    edit(el('MaxPlayers'), '2');
+    assert.equal(n.validateRoomInputs(), null);
+    assert.match(el('MaxPlayers').validationMessage, /excluded/);
+    edit(el('MaxPlayers'), '4');
+    editName().focus();
+    peer.receive('join_request', { request_id: 9, player_name: 'Sam' });
+    assert.equal(document.activeElement, editName());
+    action().focus();
+    peer.receive('quality_report', { player: 2, rtt_ms: 40, jitter_ms: 3 });
+    assert.equal(document.activeElement, action());
+    peer.receive('join_resolved', { request_id: 9, approved: false });
+    assert.equal(document.activeElement, el('ClosePanel'));
+    edit(roster.querySelector('[data-move-player="2"]'), '3');
+    n.movePlayer(1, 2);
+    assert.deepEqual(peer.messages('player_move'), [
+        { type: 'player_move', player: 2, target: 3 },
+        { type: 'player_move', player: 1, target: 2 }
+    ]);
 });
 
 test('a rejected pending request never enters a room or starts the emulator', async t => {
@@ -1664,6 +2170,19 @@ test('compressed host snapshots advertise the wire size, and a bad frame cannot 
     assert.equal(n.lastSyncMode, 'full (gzip)');
     peer.receive('peer_ready', { phase: 'initial_state_loaded', player: 2, frame: 1, hash });
     assert.equal(n.state, 'error');
+    assert.deepEqual(peer.messages('resume'), []);
+});
+
+test('a compressor rejection reports the cause without sending a state preface or starting play', async t => {
+    const { n, peer, inject, app } = await started(t);
+    const failure = Promise.withResolvers();
+    app.failLoadingStatus = (_, message) => failure.resolve(message);
+    inject('n64ServerlessCompress', () => Promise.reject('codec unavailable'));
+    compatible(peer, 2);
+    assert.match(await failure.promise, /initial state transfer: codec unavailable/);
+    assert.equal(n.state, 'error');
+    assert.deepEqual(peer.messages('state_transfer_start'), []);
+    assert.deepEqual(peer.sent.filter(ArrayBuffer.isView), []);
     assert.deepEqual(peer.messages('resume'), []);
 });
 
@@ -2106,6 +2625,82 @@ test('delta metadata rejects truncated, duplicate, out-of-range and trailing pag
     assert.deepEqual(restores, [state.length]);
 });
 
+test('leaving while binary transfers are pending drops both snapshots and decode failures', async t => {
+    const { n, peer, restores, failures, core } = await started(t, 'client');
+    const snapshot = n.makeStatePacket(n.binaryInitialState, 0, hash);
+    const before = core.HEAPU8.slice();
+    peer.onmessage({ data: new Blob([snapshot]) });
+    const valid = n.onBinaryMessage(snapshot.buffer);
+    const invalid = n.onBinaryMessage(Uint8Array.of(
+        0x4e, 0x36, 0x34, 0x5a, 7, 0xff, 0, 0, 0, 0, 0, 0).buffer);
+    n.disconnect(true);
+    await Promise.all([valid, invalid]);
+    assert.equal(n.state, 'idle');
+    assert.deepEqual(core.HEAPU8, before);
+    assert.deepEqual(restores, []);
+    assert.deepEqual(failures, []);
+    assert.deepEqual(peer.messages('peer_ready'), []);
+});
+
+test('a previous match’s delta cannot restore into a client without its base', async t => {
+    const { n, peer, state, restores } = await started(t, 'client');
+    await n.onBinaryMessage(n.makeStatePacket(n.binaryInitialState, 0, hash));
+    const next = state.slice();
+    next[0] = 1;
+    const { packet } = n.makeDeltaStatePacket(30, hash, next);
+    peer.receive('room_started', { room, player_slots: [1, 2] });
+    await n.onBinaryMessage(packet);
+    assert.equal(state[0], 0);
+    assert.deepEqual(restores, [state.length]);
+    assert.equal(peer.messages('state_sync_ack').at(-1).ok, false);
+    assert.equal(n.state, 'error');
+});
+
+test('a restart of the same game discards old inputs and waits for a fresh host snapshot', async t => {
+    const { n, peer, frames, animate } = await running(t, 'client');
+    peer.receive('input', { ...input, player: 1 });
+    peer.receive('room_restart', { room, rom_hash: romHash });
+    animate();
+    assert.deepEqual(frames, []);
+    assert.equal(n.state, 'handshaking');
+    assert.match(n.saveStatus, /waiting for the host save/);
+    assert.equal(peer.sent.at(-1).type, 'hello');
+    assert.equal(peer.sent.at(-1).rom_hash, romHash);
+});
+
+test('losing a player during an input stall still identifies the missing port until restart', async t => {
+    const { peer, animate, tick, el, frames } = await running(t, 'host', [1, 2, 3]);
+    peer.receive('input', input);
+    tick(101);
+    animate();
+    assert.match(el('Status').textContent, /missing Player_3 packet for frame 0/);
+    tick(101);
+    peer.receive('room_update', { room, status: 'running', player_slots: [1, 2] });
+    assert.match(el('Status').textContent, /missing P3 packet for frame 0/);
+    assert.deepEqual(frames, []);
+});
+
+test('a guest ignores another client’s completion messages and cannot resume the room', async t => {
+    const { n, peer } = await started(t, 'client', [1, 2, 3]);
+    peer.receive('peer_ready', { player: 3, phase: 'initial_state_loaded', frame: 0, hash });
+    peer.receive('peer_ready', { player: 3, phase: 'unknown' });
+    peer.receive('state_sync_ack', { player: 3, frame: 0, hash, ok: true });
+    assert.deepEqual(peer.messages('resume'), []);
+    assert.equal(n.state, 'handshaking');
+});
+
+test('duplicate coordinator pauses cannot count as host divergence or permit client corruption', async t => {
+    const { n, peer, app } = await running(t);
+    peer.receive('pause');
+    peer.receive('pause');
+    peer.receive('desync', { player: 1, frame: 0, host_hash: hash, client_hash: otherHash, client_player: 2 });
+    assert.equal(n.state, 'paused');
+    assert.equal(n.stats.hashMismatches, 0);
+    assert.deepEqual(peer.messages('resume'), []);
+    n.corruptClientRdram();
+    assert.match(app.rivetsData.lblError, /only on a running client/);
+});
+
 test('compressed packet checks reject unknown protocol, codec and expansion size before decompression', async t => {
     const { n, inject, restores } = await started(t, 'client');
     const packet = n.makeStatePacket(n.binaryInitialState, 0, hash);
@@ -2225,6 +2820,11 @@ test('deliberate corruption is restricted to a running client and refreshes its 
     assert.match(app.rivetsData.lblError, /only on a running client/);
     peer.receive('resume', { player: 1, frame: 30 });
     tick(101);
+    const previous = el('LocalHash').textContent;
+    core._netplay_corrupt_rdram = () => 0;
+    n.corruptClientRdram();
+    assert.equal(el('LocalHash').textContent, previous);
+    core._netplay_corrupt_rdram = () => (corrupted = true);
     n.corruptClientRdram();
     assert.equal(corrupted, true);
     assert.equal(el('LocalHash').textContent, hash);

@@ -69,15 +69,25 @@ void bind_buffer(unsigned set, unsigned index, struct Buffer buf)
     vkUpdateDescriptorSets(device, 1, &write, 0, NULL);
 }
 
-void bind_image(VkImageView view, VkSampler sampler)
+static void update_image(VkImageView view, VkSampler sampler, VkDescriptorType type, VkImageLayout image_layout)
 {
-    VkDescriptorImageInfo desc = {sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo desc = {sampler, view, image_layout};
     VkWriteDescriptorSet write = {
         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[0], .descriptorCount = 1,
-        .descriptorType = sampler ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-        .pImageInfo = &desc,
+        .descriptorType = type, .pImageInfo = &desc,
     };
     vkUpdateDescriptorSets(device, 1, &write, 0, NULL);
+}
+
+void bind_image(VkImageView view, VkSampler sampler)
+{
+    update_image(view, sampler, sampler ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
+void bind_storage_image(VkImageView view)
+{
+    update_image(view, VK_NULL_HANDLE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_IMAGE_LAYOUT_GENERAL);
 }
 
 void bind_sets(VkPipelineBindPoint point)
@@ -104,6 +114,7 @@ int main(int argc, char **argv)
 {
     CHECK(argc == 4 || argc == 5);
     int draw = argc == 5, probed = !strcmp(argv[2], "probed");
+    int vram = !draw && !strncmp(argv[1], "extract-", 8);
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
     VkInstanceCreateInfo instance_info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
     VkInstance instance;
@@ -122,8 +133,16 @@ int main(int argc, char **argv)
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &priority,
     };
     VkPhysicalDeviceFeatures features = {.vertexPipelineStoresAndAtomics = draw, .fragmentStoresAndAtomics = draw};
+    VkPhysicalDevice8BitStorageFeatures storage8 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES, .storageBuffer8BitAccess = VK_TRUE,
+    };
+    VkPhysicalDevice16BitStorageFeatures storage16 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES, .pNext = &storage8,
+        .storageBuffer16BitAccess = VK_TRUE,
+    };
     VkPhysicalDeviceDynamicRenderingFeatures dynamic = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES, .dynamicRendering = draw,
+        .pNext = vram ? &storage16 : NULL,
     };
     VkDeviceCreateInfo dinfo = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qinfo,
@@ -133,7 +152,8 @@ int main(int argc, char **argv)
     vkGetDeviceQueue(device, 0, 0, &queue);
 
     VkDescriptorType first = draw ? (!strcmp(argv[1], "blend") ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE :
-                              VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                              VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) :
+                             (vram ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
     VkDescriptorPoolSize sizes[] = {{first, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}};
     VkDescriptorPoolCreateInfo pool_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 2, .poolSizeCount = 3, .pPoolSizes = sizes,
@@ -159,9 +179,10 @@ int main(int argc, char **argv)
     };
     VK(vkAllocateDescriptorSets(device, &allocate, sets));
     VkPushConstantRange push = {VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(float)};
+    if (vram) push = (VkPushConstantRange){VK_SHADER_STAGE_COMPUTE_BIT, 0, 6 * sizeof(int32_t)};
     VkPipelineLayoutCreateInfo pipeline_info = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 2, .pSetLayouts = layouts,
-        .pushConstantRangeCount = draw, .pPushConstantRanges = &push,
+        .pushConstantRangeCount = draw || vram, .pPushConstantRanges = &push,
     };
     VK(vkCreatePipelineLayout(device, &pipeline_info, NULL, &layout));
     VkCommandPool commands;
@@ -174,6 +195,7 @@ int main(int argc, char **argv)
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     VK(vkBeginCommandBuffer(cmd, &begin));
     if (draw) graphics(argv[1], argv[3], argv[4], probed);
+    else if (vram) extract(argv[1], argv[3], probed);
     else compute(argv[1], argv[3], probed);
     vkDestroyCommandPool(device, commands, NULL);
     vkDestroyPipelineLayout(device, layout, NULL);

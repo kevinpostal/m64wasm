@@ -1,6 +1,6 @@
 """One bit per source point per invocation, read back from the software GPU.
 
-The admitted GLSL subset has no loops, calls to user functions, macros or
+The admitted GLSL subset has no loops, repeated calls, executable macros or
 short-circuit expressions. Thus each site executes at most once per invocation.
 Do not silently generalize these maps to shader variants that violate that rule.
 """
@@ -28,7 +28,21 @@ DECLARATION = re.compile(r'''
   | layout\(constant_id\s*=\s*1\)\s+const\ int\ PAGE_STRIDE\s*=\s*\d+;
   | layout\([^()]+\)\s*(?:(?:readonly|writeonly)\s+)?(?:uniform|buffer)\s+\w+
 ''', re.X)
-BUILTINS = {'vec2', 'vec4', 'ivec2', 'uvec4', 'uint', 'int', 'float', 'texture', 'textureLod', 'texelFetch'}
+BUILTINS = {'vec2', 'vec4', 'ivec2', 'uvec4', 'uint', 'int', 'float', 'texture', 'textureLod', 'texelFetch',
+            'any', 'greaterThanEqual', 'imageStore'}
+
+# Only this reviewed pair of flat headers is admitted. Their contents are
+# compiled into both versions; neither header receives execution credit here.
+VRAM_HEADERS = {
+    'small_types.h': 'd6ede51ef9b5c076fe4c8b94edd9dfe8e299e850663c21702df7642185ace6f1',
+    'vi_status.h': 'e7c2be5bb2849b5e648f0e350d9c749f628744a3c560407e851a8901c81196e4',
+}
+VRAM_DECLARATION = re.compile(r'''
+    \#include\ "(?:vi_status|small_types)\.h"
+  | layout\(local_size_x\ =\ 16,\ local_size_y\ =\ 8\)\ in;
+  | layout\([^()]+\)\ uniform\ writeonly\ uimage2D\ \w+;
+  | (?:layout\(constant_id\ =\ \d+\)\ )?const\ int\ \w+\ =\ [\w <>-]+;
+''', re.X)
 
 
 def require(ok, message):
@@ -37,12 +51,21 @@ def require(ok, message):
 
 
 class Shader:
-    def __init__(self, source, stage, es):
-        self.source = source
+    def __init__(self, source, stage, es, vram_dir=None):
+        self.source = self.original = source
         self.invocations, self.index = STAGES[stage]
         self.es = es
-        # Blank comments without moving byte columns. No preprocessing directive
-        # other than a version or a fixed extension is accepted.
+        self.vram = vram_dir is not None
+        self.called = False
+        if self.vram:
+            require(stage == 'comp' and not es, 'Invalid VRAM stage')
+            self.invocations = 16 * 8
+            self.index = 'gl_GlobalInvocationID.y * 16u + gl_GlobalInvocationID.x'
+            self.format_tests = {}
+        # A pair of uint32 atomics for the longer VRAM trace; no int64 GPU support needed.
+        self.trace = struct.Struct(f'<{self.invocations}{"Q" if self.vram else "I"}')
+        # Blank comments without moving byte columns. Parse the including source
+        # before expanding headers so the reported spans are original positions.
         text = re.sub(rb'/\*.*?\*/|//[^\n]*', lambda m: re.sub(rb'[^\n]', b' ', m[0]), source, flags=re.S)
         lines = text.decode('ascii').splitlines()
         require(b'\\' not in source and 'm64Probe' not in text.decode('ascii'), 'Ambiguous shader mapping')
@@ -55,13 +78,27 @@ class Shader:
         require(self.take() == version, f'Expected {version}')
         if self.peek() == '#extension GL_EXT_samplerless_texture_functions : require':
             self.take()
-        while DECLARATION.fullmatch(self.peek()):
-            if not self.take().endswith(';'):
+        while DECLARATION.fullmatch(self.peek()) or (self.vram and VRAM_DECLARATION.fullmatch(self.peek())):
+            declaration = self.take()
+            if not declaration.endswith(';') and not declaration.startswith('#include'):
                 require(self.take() == '{', 'Missing interface block')
-                while re.fullmatch(r'(?:float|uint|uvec4) \w+(?:\[\d*\])?;', self.peek()):
+                while re.fullmatch(r'(?:float|uint|uvec4|int|ivec2|mem_u8|mem_u16) \w+(?:\[\d*\])?;', self.peek()):
                     self.take()
                 require(re.fullmatch(r'}(?: \w+)?;', self.take()), 'Unsupported interface member')
         header = '\n'.join(lines[:self.current()[0] - 1])
+        if self.vram:
+            require('layout(local_size_x = 16, local_size_y = 8) in;' in header, 'Unknown workgroup dimensions')
+            body_tokens = set(re.findall(r'\w+', '\n'.join(lines[self.current()[0] - 1:])))
+            for filename, digest in VRAM_HEADERS.items():
+                contents = (vram_dir / filename).read_bytes()
+                require(sha256(contents).hexdigest() == digest, f'Unreviewed GLSL include: {filename}')
+                directive = f'#include "{filename}"'
+                require(header.count(directive) == source.count(directive.encode()) == 1,
+                        f'Expected one top-level include: {filename}')
+                definitions = set(re.findall(r'^#define\s+(\w+)', contents.decode('ascii'), re.M))
+                require(not body_tokens & definitions, 'Unmapped GLSL macro in executable code')
+                header = header.replace(directive, contents.decode('ascii'))
+                self.original = self.original.replace(directive.encode(), contents)
         if es:
             qualifier = 'flat' if stage == 'vert' else 'layout(location=1)'
             storage = f'{qualifier} out highp uint m64Probe;'
@@ -71,6 +108,8 @@ class Shader:
         self.output = [header, storage]
         while self.pos < len(self.code):
             match = re.fullmatch(r'void\s+(\w+)\(\)', self.peek())
+            if self.vram and not match:
+                match = re.fullmatch(r'uvec4 (fetch_color)\(ivec2 \w+\)', self.peek())
             require(match and match[1] not in self.functions and match[1] not in BUILTINS,
                     f'Unsupported shader function: {self.current()}')
             name = match[1]
@@ -84,6 +123,7 @@ class Shader:
             self.functions[name] = (bit, self.block())
             self.output.append('}')
         require('main' in self.functions, 'Missing shader entry point')
+        require(not self.vram or self.called, 'Expected one VRAM fetch call site')
         self.probed = '\n'.join(self.output).encode('ascii')
 
     def current(self):
@@ -101,7 +141,7 @@ class Shader:
     def site(self, metric, label):
         line, col, text = self.current()
         bit = 1 << len(self.points)
-        require(bit < 2**32, 'Shader exceeds the 32-point trace word')
+        require(bit < 1 << (64 if self.vram else 32), 'Shader exceeds the trace word')
         self.points.append((metric, [line, col, line, col + len(text), label], bit))
         return bit
 
@@ -109,12 +149,20 @@ class Shader:
         if self.es:
             self.output.append(f'm64Probe |= {bit}u;')
         else:
-            self.output.append(f'atomicOr(m64Probe[{self.index}], {bit}u);')
+            index = self.index
+            if self.vram:
+                high = int(bit >= 2**32)
+                index = f'2u * ({index}) + {high}u'
+                bit >>= 32 * high
+            self.output.append(f'atomicOr(m64Probe[{index}], {bit}u);')
 
     def block(self):
         body = []
         while self.peek() != '}':
-            body.append(self.statement())
+            if re.fullmatch(r'uvec4 \w+;', self.peek()):  # No initializer or executable operation.
+                self.output.append(self.take())
+            else:
+                body.append(self.statement())
         self.take()
         return body
 
@@ -136,6 +184,11 @@ class Shader:
         conditional = re.fullmatch(r'if\s*\(([^;{}]+)\)', text)
         expression = conditional[1] if conditional else text
         calls = re.findall(r'\b(\w+)\s*\(', expression)
+        call = self.vram and re.fullmatch(r'uvec4 \w+\s*=\s*fetch_color\(\w+\);', text)
+        if call:
+            require(not self.called and 'fetch_color' in self.functions, 'Repeated or recursive shader call')
+            self.called = True
+            calls.remove('fetch_color')
         require(not re.search(r'\?|&&|\|\||\^\^|#|\b(?:for|while|do|switch|discard|break|continue)\b', text)
                 and set(calls) <= BUILTINS, f'Unmapped expression at {line}:{col}: {text}')
         bit = self.site('statements', 'if' if conditional else 'statement')
@@ -143,6 +196,9 @@ class Shader:
         if conditional:
             yes = self.site('branches', 'true')
             no = self.site('branches', 'false')
+            if self.vram and conditional[1] in ('FMT_RGBA8888', 'FMT_RGBA5551', '!FETCH_AA'):
+                require(conditional[1] not in self.format_tests, 'Ambiguous VI format branch')
+                self.format_tests[conditional[1]] = yes, no
             self.output.append(self.take())
             then = self.arm(yes)
             self.output.append('else')
@@ -155,10 +211,31 @@ class Shader:
                 self.code[self.pos] = row, start + 5, other[5:]
             otherwise = self.arm(no, other == 'else' or other.startswith('else if'))
             return bit, (then, otherwise)
-        require(text == 'return;' or re.fullmatch(r'(?:\w+\s+)?\w+(?:\[[^;{}]+\])?\s*[+*]?=\s*[^;{}]+;', text),
-                f'Unsupported shader statement at {line}:{col}: {text}')
+        returning = re.fullmatch(r'return(?: \w+)?;', text)
+        require(returning or re.fullmatch(r'(?:\w+\s+)?\w+(?:\.\w+|\[[^;{}]+\])?\s*(?:[+*&]|>>)?=\s*[^;{}]+;', text)
+                or re.fullmatch(r'imageStore\([^;{}]+\);', text), f'Unsupported shader statement at {line}:{col}: {text}')
         self.output.append(self.take())
-        return bit, 'return' if text == 'return;' else None
+        return bit, 'return' if returning else 'fetch_color' if call else None
+
+    def validate_scanout(self, name, expected, words):
+        # A trace may be structurally valid but belong to another specialization.
+        # Validate actual branch bits before merging dispatches. The second
+        # format test is skipped altogether on the 8888 path.
+        rgba32 = name in ('extract-8888', 'extract-scaled')
+        outcomes = {'FMT_RGBA8888': rgba32, 'FMT_RGBA5551': None if rgba32 else name == 'extract-5551',
+                    '!FETCH_AA': name == 'extract-scaled'}
+        require(self.format_tests.keys() == outcomes.keys(), 'Unmapped VI format tests')
+        mask = taken = 0
+        for condition, outcome in outcomes.items():
+            yes, no = self.format_tests[condition]
+            mask |= yes | no
+            if outcome is not None:
+                taken |= yes if outcome else no
+        entry = self.functions['fetch_color'][0]
+        for lane, word in enumerate(words):
+            written = expected[4 * lane + 3] != 0xa5
+            require(bool(word & entry) == written, f'{name}: fetch/readback mismatch in lane {lane}')
+            require(word & mask == (taken if written else 0), f'{name}: wrong VI specialization in lane {lane}')
 
     def validate_trace(self, word):
         # Reject missing outcomes, impossible paths, hits after a return, orphan
@@ -170,7 +247,12 @@ class Shader:
                 remaining ^= bit
                 if action == 'return':
                     return True
-                if action:
+                if action == 'fetch_color':
+                    entry, callee = self.functions[action]
+                    require(remaining & entry, 'Missing shader callee entry')
+                    remaining ^= entry
+                    require(walk(callee), 'Missing shader callee return')
+                elif action:
                     arms = [arm for arm in action if remaining & arm[0]]
                     require(len(arms) == 1, 'Missing or contradictory shader branch probes')
                     choice, child = arms[0]
@@ -205,16 +287,25 @@ class Shader:
 def cases(root, paths, variant):
     suites = runpy.run_path(str(root / TEST / 'cases.py'))['CASES']
     require(variant in suites and len(paths) == len(set(paths)), 'Unknown shader variant or duplicate source')
+    # Specialization constants vary at dispatch, not at source mapping time.
+    mapped = {}
     for name, (expected, names) in suites[variant].items():
         if not set(names).issubset(paths):
             continue
         stages = ('comp',) if len(names) == 1 else ('vert', 'frag')
-        shaders = {path: Shader((root / path).read_bytes(), stage, variant == 'gles300')
-                   for path, stage in zip(names, stages, strict=True)}
+        shaders = {}
+        for path, stage in zip(names, stages, strict=True):
+            if path not in mapped:
+                src = root / path
+                mapped[path] = Shader(src.read_bytes(), stage, variant == 'gles300',
+                                      src.parent if src.name == 'extract_vram.comp' else None)
+            shaders[path] = mapped[path]
         digest = sha256(f'{variant}/{name}'.encode())
         for path, shader in shaders.items():
             digest.update(path.encode())
             digest.update(sha256(shader.source).digest())
+            if shader.vram:
+                digest.update(sha256(shader.original).digest())
             digest.update(sha256(shader.probed).digest())
         yield name, stages, expected, shaders, digest.digest()
 
@@ -235,17 +326,22 @@ def collect(root: Path, out: Path, paths: list[str], variant: str):
         runner = tmp / 'unit'
         subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-o', runner, *sources],
                        cwd=root / TEST, check=True)
+        compiled = {}
         for name, stages, expected, shaders, digest in cases(root, paths, variant):
             for mode in ('original', 'probed'):
                 command = [runner, mode] if es else [runner, name, mode]
                 for stage, shader in zip(stages, shaders.values(), strict=True):
-                    src = tmp / f'{name}.{stage}'
-                    src.write_bytes(shader.source if mode == 'original' else shader.probed)
-                    if not es:
-                        binary = src.with_suffix(f'.{stage}.spv')
-                        subprocess.run(['glslangValidator', '-V', '-o', binary, src], check=True)
-                        src = binary
-                    command.append(src)
+                    key = shader, mode
+                    if key not in compiled:
+                        src = tmp / f'{name}.{mode}.{stage}'
+                        src.write_bytes(shader.original if mode == 'original' else shader.probed)
+                        if not es:
+                            binary = src.with_suffix(f'.{stage}.spv')
+                            target = ['--target-env', 'vulkan1.2'] if shader.vram else []
+                            subprocess.run(['glslangValidator', '-V', *target, '-o', binary, src], check=True)
+                            src = binary
+                        compiled[key] = src
+                    command.append(compiled[key])
                 readback = subprocess.check_output(command, env=env, cwd=tmp, timeout=30)
                 (out / f'{name}.{mode}.bin').write_bytes(digest + readback)
                 require(readback.startswith(expected), f'{name}: wrong {mode} GPU output: {readback[:len(expected)].hex()}')
@@ -254,6 +350,7 @@ def collect(root: Path, out: Path, paths: list[str], variant: str):
 def normalize(root: Path, out: Path, paths: list[str], variant: str) -> dict:
     result = {path: {'unmeasured': f'No complete shader unit pipeline for {variant}: {path}'} for path in paths}
     files = set()
+    traces = defaultdict(list)
     for name, _, expected, shaders, digest in cases(root, paths, variant):
         original = out / f'{name}.original.bin'
         probed = out / f'{name}.probed.bin'
@@ -264,11 +361,15 @@ def normalize(root: Path, out: Path, paths: list[str], variant: str) -> dict:
         require(reference == digest + expected and data.startswith(reference),
                 f'{name}: stale shader map or incorrect GPU output')
         offset = len(reference)
-        require(len(data) == offset + 4 * sum(s.invocations for s in shaders.values()),
+        require(len(data) == offset + sum(s.trace.size for s in shaders.values()),
                 f'{name}: wrong shader probe count')
         for path, shader in shaders.items():
-            words = struct.unpack_from(f'<{shader.invocations}I', data, offset)
-            result[path] = shader.metrics(words)
-            offset += 4 * shader.invocations
+            words = shader.trace.unpack_from(data, offset)
+            if shader.vram:
+                shader.validate_scanout(name, expected, words)
+            traces[path, shader].extend(words)
+            offset += shader.trace.size
     require(set(out.glob('*.bin')) == files, 'Unexpected shader readback')
+    for (path, shader), words in traces.items():
+        result[path] = shader.metrics(words)
     return result
