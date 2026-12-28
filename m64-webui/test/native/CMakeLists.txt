@@ -1,0 +1,30 @@
+cmake_minimum_required(VERSION 3.20)
+project(m64_native_units LANGUAGES C)
+
+option(SANITIZE "Run ASan and UBSan instead of collecting coverage" OFF)
+if(NOT SANITIZE AND (NOT CMAKE_C_COMPILER_ID STREQUAL "Clang" OR NOT CMAKE_C_COMPILER_VERSION MATCHES "^18\\."))
+    message(FATAL_ERROR "Native coverage needs Clang 18 and matching LLVM tools")
+endif()
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+get_filename_component(repo "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
+set(src "${repo}/m64-webui/code/src")
+set(si "${src}/mupen64plus-core/src/si")
+
+add_compile_options(-O0 -g -UNDEBUG)
+if(SANITIZE)
+    add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=all)
+    add_link_options(-fsanitize=address,undefined)
+endif()
+
+add_library(mempak OBJECT "${si}/mempak.c")
+target_include_directories(mempak PUBLIC "${si}" PRIVATE "${src}/libretro-common/include")
+add_executable(mempak_test mempak_test.c)
+target_link_libraries(mempak_test PRIVATE mempak)
+if(NOT SANITIZE)
+    target_compile_options(mempak PRIVATE -fprofile-instr-generate -fcoverage-mapping
+                           "-fcoverage-prefix-map=${repo}=/source")
+    target_link_options(mempak_test PRIVATE -fprofile-instr-generate)
+endif()
+
+enable_testing()
+add_test(NAME mempak COMMAND mempak_test)

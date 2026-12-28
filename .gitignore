@@ -1,3 +1,4 @@
 deploy.sh
 node_modules/
+__pycache__/
 *.[zZnNvV]64

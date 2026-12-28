@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
+const { setImmediate: nextTurn } = require('node:timers/promises');
 const {
     N64ServerlessHostSession,
     N64ServerlessNetplayTransport,
@@ -458,6 +459,83 @@ test('dedicated invitations reject unsafe endpoints and invalid room IDs',
         }), null);
     });
 
+test('dedicated invitations reject malformed payloads and unsafe room IDs',
+    () => {
+        const parse = (payload) => N64DedicatedNetplayTransport.parseInvite({
+            hash: '#/invite/' + payload
+        });
+        const encode = (text) => Buffer.from(text).toString('base64url');
+        for (const payload of [
+            'abc', '____', 'A'.repeat(769),
+            encode('t/relay.example/netplay/9007199254740992'),
+            encode('t/relay.example/netplay/01'),
+            encode('t/relay.example')
+        ]) {
+            assert.equal(parse(payload), null, payload);
+        }
+        assert.deepEqual(parse(encode('t/relay.example/netplay/9007199254740991')), {
+            serverUrl: 'https://relay.example/netplay',
+            endpoint: 'relay.example/netplay',
+            room: Number.MAX_SAFE_INTEGER
+        });
+
+        // A syntactically valid endpoint on either side of the encoded limit.
+        const endpoint = 'relay.example/'.padEnd(572, 'a');
+        assert.deepEqual(parse(encode('t/' + endpoint + '/1')), {
+            serverUrl: 'https://' + endpoint, endpoint: endpoint, room: 1
+        });
+        assert.equal(parse(encode('t/' + endpoint + 'a/1')), null);
+    });
+
+test('dedicated WebSocket invites retain protocol across legacy formats', () => {
+    const expected = {
+        serverUrl: 'wss://relay.example/netplay',
+        endpoint: 'relay.example/netplay',
+        room: 7
+    };
+    for (const prefix of ['', 'd/']) {
+        const payload = Buffer.from(prefix + 'relay.example/netplay/7')
+            .toString('base64url');
+        assert.deepEqual(N64DedicatedNetplayTransport.parseInvite({
+            hash: '#/invite/' + payload
+        }), expected);
+    }
+    const hash = '#netplay=dedicated&server=wss%3A%2F%2Frelay.example%2Fnetplay';
+    assert.deepEqual(N64DedicatedNetplayTransport.parseInvite({
+        hash: hash + '&room=7'
+    }), expected);
+    for (const fragment of [hash, hash + '&room=9007199254740992', '#other'])
+        assert.equal(N64DedicatedNetplayTransport.parseInvite({ hash: fragment }), null);
+    assert.equal(N64DedicatedNetplayTransport.parseInvite(null), null);
+});
+
+test('dedicated endpoints use configured hosts and reject unsafe overrides', () => {
+    const Transport = N64DedicatedNetplayTransport;
+    const location = { host: 'game.example:8080', href: 'https://game.example/' };
+    assert.equal(Transport.defaultUrl({
+        NETPLAY_SERVER_URL: ' wss://Relay.Example/netplay/ '
+    }, location), 'relay.example/netplay');
+    assert.equal(Transport.defaultUrl({ NETPLAY_SERVER_URL: ' ' }, location),
+        'game.example:8080/netplay');
+    assert.equal(Transport.defaultUrl({}, {}), 'localhost:5500/netplay');
+
+    for (const endpoint of [
+        '', 'ws://relay.example', 'relay.example:0', 'relay.example:65536',
+        'relay.example/path?token=x', 'relay.example/#room'
+    ]) {
+        assert.throws(() => new Transport(endpoint), /secure endpoint/);
+        assert.throws(() => Transport.invitationUrl(location, endpoint, 1),
+            /Cannot create an invitation/);
+        assert.equal(Transport.displayServerUrl(endpoint), '');
+        assert.equal(Transport.endpointWithoutScheme(endpoint), '');
+        assert.equal(Transport.webTransportUrl(endpoint), '');
+        assert.equal(Transport.websocketUrl(endpoint), '');
+    }
+    for (const room of [0, 1.5, Number.MAX_SAFE_INTEGER + 1])
+        assert.throws(() => Transport.invitationUrl(location, 'relay.example', room),
+            /Cannot create an invitation/);
+});
+
 test('direct payload compression round-trips without changing bytes', async () => {
     const source = new Uint8Array(128 * 1024);
     source.fill(0x42);
@@ -735,8 +813,15 @@ test('the dedicated transport exposes only the shared socket contract', () => {
 
     const transport = new N64DedicatedNetplayTransport(
         'wss://relay.example/netplay', FakeWebSocket);
+    const messages = [];
+    const errors = [];
+    const closes = [];
     let opened = false;
     transport.onopen = () => { opened = true; };
+    transport.onmessage = (event) => messages.push(event.data);
+    transport.onerror = (event) => errors.push(event.message);
+    transport.onclose = (event) => closes.push(event.code);
+    assert.throws(() => transport.send('early'), /not open/);
     transport.socket.readyState = 1;
     transport.socket.onopen({ type: 'open' });
     transport.send('hello');
@@ -745,73 +830,92 @@ test('the dedicated transport exposes only the shared socket contract', () => {
     assert.equal(transport.mode, 'dedicated');
     assert.equal(transport.readyState, 1);
     assert.deepEqual(transport.socket.sent, ['hello']);
+    assert.equal(transport.socket.binaryType, 'arraybuffer');
+    const invitation = new URL(transport.invitationUrl({
+        href: 'https://game.example/'
+    }, 5));
+    assert.deepEqual(N64DedicatedNetplayTransport.parseInvite(invitation), {
+        serverUrl: 'wss://relay.example/netplay',
+        endpoint: 'relay.example/netplay',
+        room: 5
+    });
+    transport.socket.onmessage({ data: 'reply' });
+    transport.socket.onerror({ message: 'lost connection' });
+    transport.close();
+    assert.equal(transport.socket.readyState, 3);
+    assert.throws(() => transport.send('late'), /not open/);
+    transport.socket.onclose({ code: 1006 });
+    transport.socket.onclose({ code: 1000 });
+    assert.deepEqual(messages, ['reply']);
+    assert.deepEqual(errors, ['lost connection']);
+    assert.deepEqual(closes, [1006]);
+    assert.equal(transport.readyState, 3);
 });
 
-test('dedicated HTTPS endpoints use framed WebTransport messages', async () => {
+function dedicatedStream() {
+    let input;
+    const readable = new ReadableStream({
+        start(controller) { input = controller; }
+    });
     const writes = [];
-    const datagramWrites = [];
+    const writer = {
+        write: async (bytes) => writes.push(Uint8Array.from(bytes)),
+        close: async () => {}
+    };
+    return { input, readable, writes, writer, writable: { getWriter: () => writer } };
+}
+
+function dedicatedHarness({ ready = Promise.resolve(), datagrams, WebSocket } = {}) {
+    const stream = dedicatedStream();
     const sessions = [];
+    const closed = Promise.withResolvers();
     class FakeWebTransport {
-        constructor(url, options) {
+        constructor(url) {
             this.url = url;
-            this.options = options;
-            this.ready = Promise.resolve();
-            this.closed = new Promise(() => {});
-            this.datagrams = {
-                writable: {
-                    getWriter: () => ({
-                        write: async (bytes) => datagramWrites.push(
-                            Uint8Array.from(bytes)),
-                        close: async () => {}
-                    })
-                },
-                readable: {
-                    getReader: () => ({
-                        read: () => new Promise(() => {}),
-                        releaseLock: () => {}
-                    })
-                }
-            };
+            this.ready = ready;
+            this.closed = closed.promise;
+            this.datagrams = datagrams;
+            this.closeCalls = [];
             sessions.push(this);
         }
 
         async createBidirectionalStream() {
-            return {
-                writable: {
-                    getWriter: () => ({
-                        write: async (bytes) => writes.push(
-                            Uint8Array.from(bytes)),
-                        close: async () => {}
-                    })
-                },
-                readable: {
-                    getReader: () => ({
-                        read: () => new Promise(() => {}),
-                        releaseLock: () => {}
-                    })
-                }
-            };
+            return stream;
         }
 
         close(details) {
-            this.closeDetails = details;
+            this.closeCalls.push(details);
         }
     }
 
     const transport = new N64DedicatedNetplayTransport(
         'relay.example/netplay', {
             WebTransport: FakeWebTransport,
-            WebSocket: class {
+            WebSocket: WebSocket || class {
                 constructor() {
                     throw new Error('WebSocket fallback was not expected');
                 }
             }
         });
-    let opened = false;
-    transport.onopen = () => { opened = true; };
-    await new Promise((resolve) => setImmediate(resolve));
+    const opens = [];
+    const messages = [];
+    const errors = [];
+    const closes = [];
+    transport.onopen = (event) => opens.push(event);
+    transport.onmessage = (event) => messages.push(event.data);
+    transport.onerror = (event) => errors.push(event);
+    transport.onclose = (event) => closes.push(event);
+    return { transport, sessions, stream, closed, opens, messages, errors, closes };
+}
 
-    assert.equal(opened, true);
+test('dedicated HTTPS endpoints use framed WebTransport messages', async () => {
+    const datagrams = dedicatedStream();
+    const { transport, sessions, stream, opens } = dedicatedHarness({ datagrams });
+    const writes = stream.writes;
+    const datagramWrites = datagrams.writes;
+    await nextTurn();
+
+    assert.deepEqual(opens, [{ type: 'open', transport: 'webtransport' }]);
     assert.equal(transport.transportName, 'webtransport');
     assert.equal(sessions[0].url, 'https://relay.example:443/netplay');
     assert.deepEqual(writes[0],
@@ -829,9 +933,238 @@ test('dedicated HTTPS endpoints use framed WebTransport messages', async () => {
         'latency_ping');
     assert.equal(writes.length, 2);
     transport.close(7, 'done');
-    assert.deepEqual(sessions[0].closeDetails,
-        { closeCode: 7, reason: 'done' });
+    assert.deepEqual(sessions[0].closeCalls,
+        [{ closeCode: 7, reason: 'done' }]);
 });
+
+test('dedicated binary writes preserve view boundaries and drain in order',
+    async () => {
+        const { transport, stream } = dedicatedHarness();
+        await nextTurn();
+        assert.throws(() => transport.send({ data: 'wrong type' }), TypeError);
+        const pending = Promise.withResolvers();
+        const writes = [];
+        stream.writer.write = (bytes) => {
+            writes.push(bytes);
+            return pending.promise;
+        };
+        stream.writer.close = () => writes.push('closed');
+        const bytes = new Uint8Array([0xaa, 0x12, 0x34, 0xbb]);
+        transport.send(bytes.subarray(1, 3));
+        transport.send(new Uint8Array([0x56]).buffer);
+        transport.close();
+        await nextTurn();
+        const first = new Uint8Array([2, 0, 0, 0, 2, 0x12, 0x34]);
+        assert.deepEqual(writes, [first]);
+        pending.resolve();
+        await nextTurn();
+        assert.deepEqual(writes, [
+            first, new Uint8Array([2, 0, 0, 0, 1, 0x56]), 'closed'
+        ]);
+    });
+
+test('dedicated writer rejection reports one error and closes only once',
+    async () => {
+        const { transport, sessions, stream, closed, errors, closes } =
+            dedicatedHarness();
+        await nextTurn();
+        const failure = new Error('stream reset');
+        stream.writer.write = async () => { throw failure; };
+        transport.send('update');
+        await transport.writeQueue;
+        assert.deepEqual(errors, [{ error: failure, message: 'stream reset' }]);
+        assert.equal(transport.readyState, 3);
+        assert.deepEqual(closes, [{
+            type: 'close', code: 0, reason: 'stream reset', wasClean: true
+        }]);
+        transport.close(1, 'cleanup');
+        closed.resolve({ closeCode: 2, reason: 'late close' });
+        stream.input.error(new Error('late read error'));
+        await nextTurn();
+        assert.equal(errors.length, 1);
+        assert.equal(closes.length, 1);
+        assert.deepEqual(sessions[0].closeCalls,
+            [{ closeCode: 0, reason: 'stream reset' }]);
+        assert.throws(() => transport.send('late'), /not open/);
+    });
+
+test('dedicated stream reassembles split headers and coalesced messages',
+    async () => {
+        const { transport, stream, messages, errors, closes } = dedicatedHarness();
+        await nextTurn();
+        stream.input.enqueue(new Uint8Array([1, 0, 0]).buffer);
+        stream.input.enqueue(new Uint8Array([0, 2, 0xc3]));
+        await nextTurn();
+        assert.deepEqual(messages, []);
+        stream.input.enqueue(new Uint8Array([0xa9, 2, 0, 0, 0, 2, 0xaa, 0xff]));
+        stream.input.close();
+        await nextTurn();
+        assert.deepEqual(messages, ['é', new Uint8Array([0xaa, 0xff]).buffer]);
+        assert.deepEqual(errors, []);
+        assert.deepEqual(closes, []);
+        assert.equal(stream.readable.locked, false);
+        transport.close();
+    });
+
+test('dedicated stream rejects invalid frames before delivering data', async () => {
+    for (const [frame, reason] of [
+        [[1, 2, 0, 0, 1], /exceeds the client limit/],
+        [[3, 0, 0, 0, 0], /Unknown WebTransport message type/],
+        [[2, 0, 0, 0, 2, 1], /ended inside a message/],
+        [[1, 0, 0, 0, 1, 0xff], /utf-8/i]
+    ]) {
+        const { stream, messages, errors, closes } = dedicatedHarness();
+        await nextTurn();
+        stream.input.enqueue(new Uint8Array(frame));
+        stream.input.close();
+        await nextTurn();
+        assert.deepEqual(messages, []);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0].message, reason);
+        assert.equal(closes.length, 1);
+        assert.equal(closes[0].reason, errors[0].message);
+        assert.equal(stream.readable.locked, false);
+    }
+});
+
+test('dedicated datagram loss does not block reliable traffic or later pings',
+    async () => {
+        const datagrams = dedicatedStream();
+        const { transport, stream, messages, errors, closes } =
+            dedicatedHarness({ datagrams });
+        await nextTurn();
+        const ping = '{"type":"latency_ping","id":0}';
+        const large = ping.padEnd(513);
+        const encode = (text) => new TextEncoder().encode(text);
+        for (const invalid of [
+            large, 'not json', 'null', '{"type":"room_join"}',
+            '{"type":"latency_ping","id":-1}',
+            '{"type":"latency_ping","id":1.5}'
+        ])
+            datagrams.input.enqueue(encode(invalid));
+        datagrams.input.enqueue(encode(ping).buffer);
+        await nextTurn();
+        assert.deepEqual(messages, ['{"type":"latency_pong","id":0}']);
+        datagrams.input.error(new Error('datagram reader stopped'));
+
+        const blocked = Promise.withResolvers();
+        const sent = [];
+        datagrams.writer.write = (bytes) => {
+            sent.push(new TextDecoder().decode(bytes));
+            if (sent.length === 1)
+                return blocked.promise;
+        };
+        const next = '{"type":"latency_ping","id":1}';
+        transport.send(ping);
+        transport.send(next);
+        transport.send(large);
+        transport.send('{"type":"room_join"}');
+        await transport.writeQueue;
+        assert.deepEqual(sent, [ping]);
+        assert.deepEqual(stream.writes.slice(1).map((frame) =>
+            new TextDecoder().decode(frame.subarray(5))), [large, '{"type":"room_join"}']);
+        blocked.reject(new Error('datagram lost'));
+        await transport.datagramWriteQueue;
+        assert.deepEqual(sent, [ping, next]);
+        assert.deepEqual(errors, []);
+        assert.deepEqual(closes, []);
+        assert.equal(datagrams.readable.locked, false);
+        transport.close();
+    });
+
+test('dedicated close cancels deferred connection and pending readiness',
+    async () => {
+        const early = dedicatedHarness();
+        early.transport.close();
+        await nextTurn();
+        assert.deepEqual(early.sessions, []);
+        assert.equal(early.closes.length, 1);
+
+        for (const outcome of ['resolve', 'reject']) {
+            const ready = Promise.withResolvers();
+            const { transport, sessions, stream, opens, errors, closes } =
+                dedicatedHarness({ ready: ready.promise });
+            await nextTurn();
+            transport.close(9, 'cancel');
+            ready[outcome](new Error('cancelled'));
+            await nextTurn();
+            assert.deepEqual(sessions[0].closeCalls,
+                [{ closeCode: 9, reason: 'cancel' }]);
+            assert.deepEqual(stream.writes, []);
+            assert.deepEqual(opens, []);
+            assert.deepEqual(errors, []);
+            assert.equal(closes.length, 1);
+            assert.equal(transport.readyState, 3);
+            assert.equal(transport.socket, null);
+        }
+    });
+
+test('dedicated readiness timeout falls back once despite late readiness',
+    async (t) => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const ready = Promise.withResolvers();
+        const urls = [];
+        class FakeWebSocket {
+            constructor(url) { urls.push(url); }
+        }
+        const { transport, sessions, stream, opens, errors } = dedicatedHarness({
+            ready: ready.promise, WebSocket: FakeWebSocket
+        });
+        await nextTurn();
+        t.mock.timers.tick(3000);
+        await nextTurn();
+        assert.deepEqual(urls, ['wss://relay.example/netplay']);
+        assert.deepEqual(sessions[0].closeCalls,
+            [{ closeCode: 0, reason: 'falling back to WebSocket' }]);
+        ready.resolve();
+        transport.socket.onopen({ type: 'open' });
+        await nextTurn();
+        assert.deepEqual(opens, [{ type: 'open' }]);
+        assert.deepEqual(errors, []);
+        assert.deepEqual(stream.writes, []);
+        assert.equal(transport.transportName, 'websocket');
+    });
+
+test('dedicated setup reports a failed fallback but throws on direct failure',
+    async () => {
+        const failure = new Error('socket unavailable');
+        class FailedSocket {
+            constructor() { throw failure; }
+        }
+        assert.throws(() => new N64DedicatedNetplayTransport(
+            'wss://relay.example', FailedSocket), /socket unavailable/);
+        const { transport, stream, sessions, opens, errors, closes } =
+            dedicatedHarness({ WebSocket: FailedSocket });
+        stream.writer.write = async () => { throw new Error('preface rejected'); };
+        await nextTurn();
+        assert.deepEqual(opens, []);
+        assert.deepEqual(errors, [{ error: failure, message: failure.message }]);
+        assert.deepEqual(closes, [{
+            type: 'close', code: 0, reason: failure.message, wasClean: false
+        }]);
+        assert.equal(sessions[0].closeCalls.length, 1);
+        assert.equal(transport.readyState, 3);
+    });
+
+test('dedicated remote shutdown propagates the reason and prevents sends',
+    async () => {
+        for (const [details, code, reason] of [
+            [{ closeCode: 8, reason: 'server shutdown' }, 8, 'server shutdown'],
+            [new Error('session lost'), 0, 'session lost']
+        ]) {
+            const { transport, closed, closes } = dedicatedHarness();
+            await nextTurn();
+            if (details instanceof Error)
+                closed.reject(details);
+            else
+                closed.resolve(details);
+            await nextTurn();
+            transport.close();
+            assert.deepEqual(closes.map((event) => [event.code, event.reason]),
+                [[code, reason]]);
+            assert.throws(() => transport.send('late'), /not open/);
+        }
+    });
 
 test('WebTransport invitations keep protocol details out of the endpoint', () => {
     const invitation = N64DedicatedNetplayTransport.invitationUrl({
