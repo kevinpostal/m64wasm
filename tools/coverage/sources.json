@@ -1313,6 +1313,7 @@
   "m64-webui/test/browser.unit.test.js": {"class":"test","lanes":{},"evidence":"Unit or regression infrastructure: browser.unit.test.js"},
   "m64-webui/test/coverage-loop.test.js": {"class":"test","lanes":{},"evidence":"Web loop instrumentation positive and negative controls."},
   "m64-webui/test/dedicated-browser.unit.test.js": {"class":"test","lanes":{},"evidence":"Unit or regression infrastructure: dedicated-browser.unit.test.js"},
+  "m64-webui/test/emscripten/callbacks.cjs": {"class":"test","lanes":{},"evidence":"Compiled EM_ASM callback units and negative coverage controls."},
   "m64-webui/test/input-controller.unit.test.js": {"class":"test","lanes":{},"evidence":"Unit or regression infrastructure: input-controller.unit.test.js"},
   "m64-webui/test/isa/requirements.txt": {"class":"test","lanes":{},"evidence":"Unit or regression infrastructure: requirements.txt"},
   "m64-webui/test/isa/test_adapter.py": {"class":"test","lanes":{},"evidence":"Unit or regression infrastructure: test_adapter.py"},

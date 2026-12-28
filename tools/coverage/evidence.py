@@ -9,7 +9,7 @@ from inventory import digest, git, load, MANIFEST
 
 # Only admitted adapters run. Other obligations remain visible in the final summary.
 ADAPTERS = {
-    'web': ('istanbul',),
+    'web': ('istanbul', 'emscripten-inline'),
     'native': ('clang18', 'clang18-gles', 'clang18-thr', 'clang18-gles-thr',
                'pure-interpreter', 'cached-interpreter', 'cxd4-portable'),
     'isa': ('armv7-neon-elf', 'armv7-neon-macho', 'armv7-thumb-neon-elf', 'armv7-thumb-neon-macho',
