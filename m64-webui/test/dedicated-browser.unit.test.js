@@ -16,6 +16,16 @@ function browser(t, constructors) {
     return { Transport: page.window.N64DedicatedNetplayTransport, queue };
 }
 
+test('relay endpoints require a secure scheme, hostname and usable port', t => {
+    const { Transport } = browser(t);
+    assert.equal(Transport.normalizeServerUrl('Relay.Example:443/game'), 'https://relay.example/game');
+    assert.equal(Transport.normalizeServerUrl('WSS://Relay.Example:8443/rooms'), 'wss://relay.example:8443/rooms');
+    for (const endpoint of ['', 'http://relay.example', 'https://relay.example:0',
+        'https://relay.example:65536', 'https://user@relay.example',
+        'https://relay.example/game?query=1', 'https://relay.example/#room'])
+        assert.equal(Transport.normalizeServerUrl(endpoint), null, endpoint);
+});
+
 test('a browser without secure transports fails directly or reports failed negotiation', async t => {
     const { Transport, queue } = browser(t);
     assert.throws(() => new Transport('wss://relay.example'), /neither WebTransport nor WebSocket/);

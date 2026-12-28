@@ -31,8 +31,8 @@ static int casencmp(const char *a, const char *b, size_t n)
 
    for (i = 0; i < n; i++)
    {
-      int a_lower = tolower(a[i]);
-      int b_lower = tolower(b[i]);
+      int a_lower = tolower((unsigned char)a[i]);
+      int b_lower = tolower((unsigned char)b[i]);
       if (a_lower != b_lower)
          return a_lower - b_lower;
    }

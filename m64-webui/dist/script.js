@@ -2008,7 +2008,7 @@ class MyClass {
 
     findInDatabase() {
 
-        if (!window["indexedDB"]==undefined){
+        if (!window.indexedDB) {
             console.log('indexedDB not available');
             return;
         }
@@ -2103,7 +2103,7 @@ class MyClass {
 
     saveToDatabase(data) {
 
-        if (!window["indexedDB"]==undefined){
+        if (!window.indexedDB) {
             console.log('indexedDB not available');
             return;
         }

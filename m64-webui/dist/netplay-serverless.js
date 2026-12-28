@@ -468,6 +468,7 @@ class N64ServerlessHostSession {
                 'Player 1 can only be swapped with another connected player.');
             return;
         }
+        const sourcePeer = this.playerPeers.get(player);
         const wasRunning = this.room.state === 'running';
         this.room.state = 'lobby';
         if (wasRunning)
@@ -515,7 +516,12 @@ class N64ServerlessHostSession {
             return;
         }
 
-        const sourcePeer = this.playerPeers.get(player);
+        // The pause callback can synchronously process a peer departure.
+        if (this.playerPeers.get(player) !== sourcePeer) {
+            this.rejectLocal('The selected player is no longer connected.');
+            this.startRoom();
+            return;
+        }
         const targetPeer = this.playerPeers.get(target);
         const sourceName = this.playerNames.get(player) ||
             'Player_' + player;

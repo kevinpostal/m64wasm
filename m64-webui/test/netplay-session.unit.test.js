@@ -1448,6 +1448,20 @@ test('only adjustable differences prompt for changes, with bounded diagnostics f
     assert.equal(n.compatibilityHello().config.gfx_plugin, 'glide64');
 });
 
+test('room cheats can be applied and restored before local cheats are initialized', async t => {
+    const { n, app, saves } = fixture(t);
+    delete app.rivetsData.cheats;
+    const offer = n.compatibilityHello();
+    offer.config.cheats = [{ address: 16, value: 3 }];
+    window.confirm = () => true;
+    assert.equal(await n.ensureRoomCompatibility({ match_key: JSON.stringify(offer) }), true);
+    assert.deepEqual(saves.at(-1), [
+        { name: 'Netplay room cheat', address: 16, value: 3, active: true }
+    ]);
+    n.disconnect(true);
+    assert.deepEqual(app.rivetsData.cheats, []);
+});
+
 test('the first settings snapshot survives multiple room overrides and is consumed once on leave', async t => {
     const { n, app, saves, el } = fixture(t);
     const data = app.rivetsData;
@@ -1901,6 +1915,14 @@ test('an invalid relay address cannot create a list socket or join a room', asyn
     assert.deepEqual(sockets, []);
     n.sendQualityProbe();
     assert.equal(n.qualityPings.size, 0);
+});
+
+test('input delay uses the configured value until there are session players', async t => {
+    const { n } = await lobby(t, 'host', [1]);
+    assert.deepEqual(n.sessionPlayers, []);
+    assert.equal(n.recommendedInputDelay(), n.inputDelay);
+    n.disconnect(true);
+    assert.equal(n.recommendedInputDelay(), n.inputDelay);
 });
 
 test('quality probes ignore duplicate, expired, malformed and departed player reports', async t => {

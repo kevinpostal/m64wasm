@@ -1412,6 +1412,16 @@ test('rejecting an unsupported replacement preserves the running game identity',
     assert.equal(app.rom_display_name, 'Original');
 });
 
+test('legacy save handlers tolerate IndexedDB being disabled', async t => {
+    const { app, w, events } = await setup(t);
+    w.indexedDB = undefined;
+    assert.doesNotThrow(() => app.findInDatabase());
+    assert.doesNotThrow(() => app.saveToDatabase(new w.Uint8Array([1])));
+    assert.deepEqual(events.slice(-2), [
+        ['log', 'indexedDB not available'], ['log', 'indexedDB not available']
+    ]);
+});
+
 test('legacy saves use ROM-specific keys and SRAM writes wait for the core notification', async t => {
     const { app, mod, data, w, tick, files, messages } = await setup(t);
     app.rom_name = 'rom.v64';

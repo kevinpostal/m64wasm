@@ -288,19 +288,13 @@ static config_section * section_deepcopy(config_section *orig_section)
                 break;
 
             case M64TYPE_STRING:
-                if (orig_var->val.string != NULL)
+                new_var->val.string = strdup(orig_var->val.string);
+                if (new_var->val.string == NULL)
                 {
-                    new_var->val.string = strdup(orig_var->val.string);
-                    if (new_var->val.string == NULL)
-                    {
-                        delete_var(new_var);
-                        delete_section(new_section);
-                        return NULL;
-                    }
+                    delete_var(new_var);
+                    delete_section(new_section);
+                    return NULL;
                 }
-                else
-                    new_var->val.string = NULL;
-
                 break;
         }
 
@@ -317,26 +311,27 @@ static config_section * section_deepcopy(config_section *orig_section)
     return new_section;
 }
 
-static void copy_configlist_active_to_saved(void)
+static m64p_error copy_configlist_active_to_saved(void)
 {
     config_section *curr_section = l_ConfigListActive;
-    config_section *last_section = NULL;
+    config_list staged = NULL;
+    config_section **next_link = &staged;
 
-    /* delete any pre-existing Saved config list */
-    delete_list(&l_ConfigListSaved);
-
-    /* duplicate all of the config sections in the Active list, adding them to the Saved list */
     while (curr_section != NULL)
     {
         config_section *new_section = section_deepcopy(curr_section);
-        if (new_section == NULL) break;
-        if (last_section == NULL)
-            l_ConfigListSaved = new_section;
-        else
-            last_section->next = new_section;
-        last_section = new_section;
+        if (new_section == NULL)
+        {
+            delete_list(&staged);
+            return M64ERR_NO_MEMORY;
+        }
+        *next_link = new_section;
+        next_link = &new_section->next;
         curr_section = curr_section->next;
     }
+    delete_list(&l_ConfigListSaved);
+    l_ConfigListSaved = staged;
+    return M64ERR_SUCCESS;
 }
 
 /* ----------------------------------------------------------- */
@@ -524,16 +519,6 @@ EXPORT int CALL ConfigHasUnsavedChanges(const char *SectionName)
                     return 1;
                 break;
             case M64TYPE_STRING:
-                if (active_var->val.string == NULL)
-                {
-                    DebugMessage(M64MSG_ERROR, "ConfigHasUnsavedChanges(): Variable '%s' NULL Active string pointer!", active_var->name);
-                    return 1;
-                }
-                if (saved_var->val.string == NULL)
-                {
-                    DebugMessage(M64MSG_ERROR, "ConfigHasUnsavedChanges(): Variable '%s' NULL Saved string pointer!", active_var->name);
-                    return 1;
-                }
                 if (strcmp(active_var->val.string, saved_var->val.string) != 0)
                     return 1;
                 break;
@@ -590,10 +575,7 @@ EXPORT m64p_error CALL ConfigSaveFile(void)
     if (!l_ConfigInit)
         return M64ERR_NOT_INIT;
 
-    /* copy the active config list to the saved config list */
-    copy_configlist_active_to_saved();
-
-    return M64ERR_SUCCESS;
+    return copy_configlist_active_to_saved();
 }
 
 EXPORT m64p_error CALL ConfigSaveSection(const char *SectionName)
@@ -649,6 +631,7 @@ EXPORT m64p_error CALL ConfigSetParameter(m64p_handle ConfigSectionHandle, const
 {
     config_section *section;
     config_var *var;
+    char *string = NULL;
 
     /* check input conditions */
     if (!l_ConfigInit)
@@ -660,13 +643,22 @@ EXPORT m64p_error CALL ConfigSetParameter(m64p_handle ConfigSectionHandle, const
     if (section->magic != SECTION_MAGIC)
         return M64ERR_INPUT_INVALID;
 
-    /* if this parameter doesn't already exist, then create it and add it to the section */
+    if (ParamType == M64TYPE_STRING)
+    {
+        string = strdup((const char *)ParamValue);
+        if (string == NULL)
+            return M64ERR_NO_MEMORY;
+    }
+
     var = find_section_var(section, ParamName);
     if (var == NULL)
     {
         var = config_var_create(ParamName, NULL);
         if (var == NULL)
+        {
+            free(string);
             return M64ERR_NO_MEMORY;
+        }
         append_var_to_section(section, var);
     }
 
@@ -694,9 +686,7 @@ EXPORT m64p_error CALL ConfigSetParameter(m64p_handle ConfigSectionHandle, const
             var->val.integer = (*((int *) ParamValue) != 0);
             break;
         case M64TYPE_STRING:
-            var->val.string = strdup((char *)ParamValue);
-            if (var->val.string == NULL)
-                return M64ERR_NO_MEMORY;
+            var->val.string = string;
             break;
     }
 
@@ -966,6 +956,12 @@ EXPORT int CALL ConfigGetParamInt(m64p_handle ConfigSectionHandle, const char *P
    config_section *section;
    config_var *var;
 
+   if (ParamName == NULL)
+   {
+      DebugMessage(M64MSG_ERROR, "ConfigGetParamInt(): Input assertion!");
+      return 0;
+   }
+
    if (!strcmp(ParamName, "AnisoFilter"))
 #ifdef HAVE_OPENGLES
       return 0;
@@ -976,7 +972,7 @@ EXPORT int CALL ConfigGetParamInt(m64p_handle ConfigSectionHandle, const char *P
    log_frontend_option(ParamName);
 
    /* check input conditions */
-   if (!l_ConfigInit || ConfigSectionHandle == NULL || ParamName == NULL)
+   if (!l_ConfigInit || ConfigSectionHandle == NULL)
    {
       DebugMessage(M64MSG_ERROR, "ConfigGetParamInt(): Input assertion!");
       return 0;
@@ -1068,6 +1064,12 @@ EXPORT int CALL ConfigGetParamBool(m64p_handle ConfigSectionHandle, const char *
    config_section *section;
    config_var *var;
 
+   if (ParamName == NULL)
+   {
+      DebugMessage(M64MSG_ERROR, "ConfigGetParamBool(): Input assertion!");
+      return 0;
+   }
+
    if (!strcmp(ParamName, "64DD"))
       printf("choose_value %s\n", "parallel-n64-64dd-hardware");
 
@@ -1109,7 +1111,7 @@ EXPORT int CALL ConfigGetParamBool(m64p_handle ConfigSectionHandle, const char *
 #endif
 
    /* check input conditions */
-   if (!l_ConfigInit || ConfigSectionHandle == NULL || ParamName == NULL)
+   if (!l_ConfigInit || ConfigSectionHandle == NULL)
    {
       DebugMessage(M64MSG_ERROR, "ConfigGetParamBool(): Input assertion!");
       return 0;

@@ -15,7 +15,7 @@ static uint32_t Reflect(uint32_t ref, char ch )
    for (i = 1; i < (ch + 1); i++)
    {
       if(ref & 1)
-         value |= 1 << (ch - i);
+         value |= UINT32_C(1) << (ch - i);
       ref >>= 1;
    }
    return value;
@@ -30,7 +30,7 @@ void CRC_BuildTable(void)
    {
       crc = Reflect( i, 8 ) << 24;
       for (j = 0; j < 8; j++)
-         crc = (crc << 1) ^ (crc & (1 << 31) ? CRC32_POLYNOMIAL : 0);
+         crc = (crc << 1) ^ (crc & (UINT32_C(1) << 31) ? CRC32_POLYNOMIAL : 0);
       CRCTable[i] = Reflect( crc, 32 );
    }
 }

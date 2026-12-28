@@ -264,6 +264,8 @@ static void check_rejections(m64p_handle core)
     EXPECT_ERROR("Input assertion", ConfigGetParamBool(NULL, "Enabled") == 0);
     EXPECT_ERROR("Input assertion", ConfigGetParamFloat(NULL, "Speed") == 0.0f);
     EXPECT_ERROR("Input assertion", ConfigGetParamString(NULL, "Profile")[0] == '\0');
+    EXPECT_ERROR("Input assertion", ConfigGetParamInt(core, NULL) == 0);
+    EXPECT_ERROR("Input assertion", ConfigGetParamBool(core, NULL) == 0);
     EXPECT_ERROR("Input assertion", ConfigGetParamFloat(core, NULL) == 0.0f);
     EXPECT_ERROR("Input assertion", ConfigGetParamString(core, NULL)[0] == '\0');
     EXPECT_ERROR("Missing", ConfigGetParamInt(core, "Missing") == 0);
@@ -379,41 +381,42 @@ static void check_allocation_failures(m64p_handle core)
     core = open_section("Core");
     check_values(core);
 
-    /* An out-of-memory string replacement can leave an unreadable value.
-     * The comparison must diagnose it, and revert must restore the snapshot. */
+    /* A failed replacement preserves the old value and the clean state. */
     fail_copy = "replacement";
     assert(ConfigSetParameter(core, "Profile", M64TYPE_STRING, "replacement") == M64ERR_NO_MEMORY);
     assert(!fail_copy);
-    EXPECT_ERROR("Profile", ConfigHasUnsavedChanges("Core") == 1);
-    assert(ConfigRevertChanges("Core") == M64ERR_SUCCESS);
-    core = open_section("Core");
+    assert(!ConfigHasUnsavedChanges("Core"));
     check_values(core);
 
-    /* A save between a failed string write and its retry must not mark the
-     * retried value clean. Any diagnostic about the incomplete snapshot
-     * should identify the affected option. */
+    /* Neither a failed value allocation nor a failed key allocation adds a key. */
+    size_t before_insert = live_allocations;
     fail_copy = "replacement";
-    assert(ConfigSetParameter(core, "Profile", M64TYPE_STRING, "replacement") == M64ERR_NO_MEMORY);
-    assert(!fail_copy);
-    expected_error = "Profile";
-    (void)ConfigSaveFile();
+    assert(ConfigSetParameter(core, "New", M64TYPE_STRING, "replacement") == M64ERR_NO_MEMORY && !fail_copy);
+    fail_copy = "New";
+    assert(ConfigSetParameter(core, "New", M64TYPE_STRING, "replacement") == M64ERR_NO_MEMORY && !fail_copy);
+    assert(live_allocations == before_insert);
+    check_values(core);
+
     assert(ConfigSetParameter(core, "Profile", M64TYPE_STRING, "replacement") == M64ERR_SUCCESS);
     assert(ConfigHasUnsavedChanges("Core"));
-    expected_error = NULL;
     assert(ConfigSaveFile() == M64ERR_SUCCESS && !ConfigHasUnsavedChanges(NULL));
     assert(ConfigSetParameter(core, "Profile", M64TYPE_STRING, "edited") == M64ERR_SUCCESS);
     assert(ConfigRevertChanges("Core") == M64ERR_SUCCESS);
     core = open_section("Core");
     assert(!strcmp(ConfigGetParamString(core, "Profile"), "replacement"));
 
-    /* SaveFile does not propagate copy errors. Check the actual dirty state
-     * and the ability to retry rather than treating its return as evidence. */
+    /* A failed snapshot does not discard the previously saved settings. */
     assert(ConfigSetParameter(core, "Count", M64TYPE_INT, &(int){8}) == M64ERR_SUCCESS);
+    size_t before_save = live_allocations;
     fail_copy = "Speed";
-    (void)ConfigSaveFile();
+    assert(ConfigSaveFile() == M64ERR_NO_MEMORY);
     assert(!fail_copy && ConfigHasUnsavedChanges("Core"));
+    assert(live_allocations == before_save);
     assert(ConfigGetParamInt(core, "Count") == 8);
-    assert(ConfigSetParameter(core, "Count", M64TYPE_INT, &(int){-7}) == M64ERR_SUCCESS);
+    assert(ConfigRevertChanges("Core") == M64ERR_SUCCESS);
+    core = open_section("Core");
+    assert(ConfigGetParamInt(core, "Count") == -7);
+    assert(!strcmp(ConfigGetParamString(core, "Profile"), "replacement"));
     assert(ConfigSetParameter(core, "Profile", M64TYPE_STRING, "12.5") == M64ERR_SUCCESS);
     assert(ConfigSaveFile() == M64ERR_SUCCESS && !ConfigHasUnsavedChanges(NULL));
     check_values(core);

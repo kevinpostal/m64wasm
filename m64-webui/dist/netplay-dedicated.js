@@ -10,7 +10,7 @@ function n64DedicatedEncodeInvite(value) {
 }
 
 function n64DedicatedDecodeInvite(value) {
-    if (!/^[A-Za-z0-9_-]{4,768}$/.test(value || ''))
+    if (!/^[A-Za-z0-9_-]{4,768}$/.test(value))
         return null;
     try {
         const base64 = value.replace(/-/g, '+').replace(/_/g, '/') +
@@ -307,27 +307,13 @@ class N64DedicatedNetplayTransport {
 
     static normalizeServerUrl(value) {
         try {
-            let endpoint = String(value || '').trim();
-            const hasScheme = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//i.test(endpoint);
-            if (!hasScheme)
-                endpoint = 'https://' + endpoint;
-            if (!endpoint)
+            const endpoint = String(value || '').trim();
+            const pattern = /^(https:\/\/|wss:\/\/)?[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:\/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*)?$/i;
+            const match = pattern.exec(endpoint);
+            if (!match)
                 return null;
-            const endpointBody = endpoint.replace(/^https?:\/\//i, '')
-                .replace(/^wss?:\/\//i, '');
-            if (!/^[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:\/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*)?$/.test(
-                    endpointBody))
-                return null;
-            const url = new URL(endpoint);
-            if ((url.protocol !== 'wss:' && url.protocol !== 'https:') ||
-                url.username || url.password ||
-                url.search || url.hash || !url.hostname)
-                return null;
-            if (!/^(?:\/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*)?$/.test(url.pathname))
-                return null;
-            if (url.port && (Number(url.port) < 1 || Number(url.port) > 65535))
-                return null;
-            return url.toString();
+            const url = new URL(match[1] ? endpoint : 'https://' + endpoint);
+            return url.port === '0' ? null : url.toString();
         } catch (error) {
             return null;
         }

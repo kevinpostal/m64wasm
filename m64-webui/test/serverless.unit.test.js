@@ -274,6 +274,27 @@ test('losing the selected host during pause cancels the transfer without misassi
     assert.equal(sent.at(-1).data.type, 'pause');
 });
 
+test('a guest leaving during a slot move cannot leave an occupied slot behind', t => {
+    const { socket, room, send, ctl } = open(t, 'host');
+    send(create);
+    room.onPeerJoin(guest.peerId);
+    ctl.onMessage(join, guest);
+    const events = [];
+    socket.onmessage = ({ data }) => {
+        const message = JSON.parse(data);
+        events.push(message);
+        if (message.type === 'pause') room.onPeerLeave(guest.peerId);
+    };
+    send({ type: 'player_move', player: 2, target: 3 });
+    assert.match(events.at(-1).message, /no longer connected/);
+    assert.deepEqual(socket.hostSession.connectedPlayers(), [1]);
+    assert.equal(socket.hostSession.peerPlayers.has(guest.peerId), false);
+
+    room.onPeerJoin(guest.peerId);
+    ctl.onMessage(join, guest);
+    assert.deepEqual(socket.hostSession.connectedPlayers(), [1, 2]);
+});
+
 const me = { peer_id: 'self', player: 1, name: ' New Host ' };
 const previous = { peer_id: host.peerId, player: 2, name: 'Owner' };
 const handoff = { summary: settings, match_key: 'game-v1', assignments: [previous, me] };

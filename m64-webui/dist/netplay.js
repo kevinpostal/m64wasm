@@ -193,7 +193,7 @@ class N64Netplay {
             .filter((report) => report && Number.isFinite(report.rtt) &&
                 Number.isFinite(report.jitter))
             .sort((left, right) => right.rtt - left.rtt);
-        if (reports.length < players.length)
+        if (!reports.length || reports.length < players.length)
             return Math.max(0, Math.min(30, base));
         const slowest = reports[0];
         const second = reports[1] || slowest;
@@ -2000,15 +2000,16 @@ class N64Netplay {
             difference.label === 'active cheats')) {
             const requested = Array.isArray(config.cheats) ?
                 config.cheats : [];
-            for (const cheat of data.cheats || [])
+            const cheats = data.cheats ?? (data.cheats = []);
+            for (const cheat of cheats)
                 cheat.active = requested.some((entry) =>
                     entry.address === cheat.address &&
                     entry.value === cheat.value);
             for (const entry of requested) {
-                if (!(data.cheats || []).some((cheat) =>
+                if (!cheats.some((cheat) =>
                     cheat.address === entry.address &&
                     cheat.value === entry.value)) {
-                    data.cheats.push({
+                    cheats.push({
                         name: 'Netplay room cheat',
                         address: entry.address,
                         value: entry.value,
