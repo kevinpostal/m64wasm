@@ -2829,8 +2829,8 @@ test('a previous match’s delta cannot restore into a client without its base',
     assert.equal(n.state, 'error');
 });
 
-test('a restart of the same game discards old inputs and waits for a fresh host snapshot', async t => {
-    const { n, peer, frames, animate } = await running(t, 'client');
+test('a restart of the same game requires a fresh host snapshot and fresh frame-zero input', async t => {
+    const { n, peer, frames, ports, animate, tick, el } = await running(t, 'client');
     peer.receive('input', { ...input, player: 1 });
     peer.receive('room_restart', { room, rom_hash: romHash });
     animate();
@@ -2839,6 +2839,19 @@ test('a restart of the same game discards old inputs and waits for a fresh host 
     assert.match(n.saveStatus, /waiting for the host save/);
     assert.equal(peer.sent.at(-1).type, 'hello');
     assert.equal(peer.sent.at(-1).rom_hash, romHash);
+
+    compatible(peer, 1);
+    await n.onBinaryMessage(n.makeStatePacket(n.binaryInitialState, 0, hash));
+    assert.equal(peer.sent.at(-1).phase, 'initial_state_loaded');
+    peer.receive('resume', { player: 1, frame: 0, initial: true, input_delay: 2 });
+    tick(101);
+    animate();
+    assert.deepEqual(frames, []);
+    assert.match(el('Status').textContent, /missing P1 packet for frame 0/);
+    peer.receive('input', { ...input, player: 1, buttons: 7 });
+    animate();
+    assert.deepEqual(frames, [0]);
+    assert.deepEqual(ports[0], [0, 7, -3, 4]);
 });
 
 test('losing a player during an input stall still identifies the missing port until restart', async t => {
