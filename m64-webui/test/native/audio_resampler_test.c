@@ -118,6 +118,7 @@ static void check_names(void)
     assert(!same_folded(NULL, name) && !same_folded(name, NULL));
     assert(same_folded(name, name) && same_folded(name, "SiNC") && !same_folded(name, "sink"));
     assert(!same_driver_name(NULL, name) && !same_driver_name(name, NULL));
+    assert(same_driver_name(name, name));
     assert(same_driver_name(name, "SINC") && !same_driver_name(name, "sin"));
     append_parentheses(name, "high", sizeof(name));
     assert(!strcmp(name, "sinc (high)"));
@@ -161,10 +162,12 @@ int main(void)
 
     assert(retro_resampler_realloc(&state, &driver, name, RESAMPLER_QUALITY_LOWER, .5));
     assert(driver == &nearest_resampler && state && state == live);
+    assert(retro_resampler_realloc(&state, &driver, driver->ident, RESAMPLER_QUALITY_LOWER, .5));
+    assert(driver == &nearest_resampler && state && state == live && releases == 3);
     const char *defaults[] = {NULL, "", "nearest-extra", "SINC"};
     for (size_t i = 0; i < sizeof defaults / sizeof *defaults; i++) {
         assert(retro_resampler_realloc(&state, &driver, defaults[i], RESAMPLER_QUALITY_NORMAL, 1));
-        assert(driver == &sinc_resampler && state && !live && releases == 3);
+        assert(driver == &sinc_resampler && state && !live && releases == 4);
     }
     driver->free(state);
     nearest_resampler = nearest;

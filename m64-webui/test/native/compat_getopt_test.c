@@ -45,14 +45,17 @@ static void test_short_arguments(void)
     assert(next(6, args) == -1);
 }
 
-static void test_help_before_other_flags(void)
+static void test_option_clusters(void)
 {
-    /* A caller handling help exits on the first option, even in a cluster. */
-    char flags[] = "-hq";
-    char *args[] = {"app", flags, NULL};
+    char flags[] = "-hqcpath";
+    char *args[] = {"app", flags, "game", NULL};
     reset();
-    assert(getopt_long(2, args, "hq", options, NULL) == 'h');
-    assert(!optarg);
+    assert(getopt_long(3, args, "hqc:", options, NULL) == 'h' && optind == 1);
+    assert(getopt_long(3, args, "hqc:", options, NULL) == 'q' && optind == 1);
+    assert(getopt_long(3, args, "hqc:", options, NULL) == 'c' && optind == 2);
+    assert(!strcmp(optarg, "path"));
+    assert(getopt_long(3, args, "hqc:", options, NULL) == -1);
+    assert(!strcmp(args[optind], "game"));
 }
 
 static void test_option_order(void)
@@ -103,7 +106,7 @@ int main(void)
 {
     test_end_of_options();
     test_short_arguments();
-    test_help_before_other_flags();
+    test_option_clusters();
     test_option_order();
     test_single_option_kind();
     test_errors();

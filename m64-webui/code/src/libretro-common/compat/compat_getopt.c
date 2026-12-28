@@ -110,7 +110,7 @@ static int parse_short(const char *optstring, char * const *argv)
       return optarg ? opt[0] : '?';
    }
 
-   if (embedded_arg)
+   if (extra_opt)
    {
       /* If we see additional characters,
        * and they don't take arguments, this
@@ -212,8 +212,5 @@ int getopt_long(int argc, char *argv[],
 
    if (short_index == 0)
       return parse_short(optstring, &argv[optind]);
-   if (long_index == 0)
-      return parse_long(longopts, &argv[optind]);
-
-   return '?';
+   return parse_long(longopts, &argv[optind]);
 }
