@@ -369,3 +369,58 @@ int main(void) { unsigned char b = 5; return first(&b) != 9 || second(&b) != 5; 
             points = native._normalize_file(file, bodies, report, header.read_bytes())
             self.assertEqual({p[0]: p[-1] for p in points['lines']},
                              {1: 1, 2: 1, 3: 1, 4: 2})
+
+    def test_normalize_merges_consumer_macro_lines(self):
+        # Public normalize(): the designated owner TU supplies the inline
+        # function; a consumer TU contributes only its outside-body macro
+        # lines (disjoint GB merged in, GA hits summed across both TUs).
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            out = root / 'out'
+            out.mkdir()
+            (root / 'mem.h').write_text('''static int align2(int x) {
+    return (x + 1) & ~1;
+}
+#define GA(p) ((unsigned char *)(p))[0]
+#define GB(p) ((unsigned char *)(p))[1]
+''')
+            sources = {
+                'owner': '''#include "mem.h"
+int owner_fn(unsigned char *p) { return GA(p) + align2(3); }
+int main(void) { unsigned char b[2] = {5, 7}; return owner_fn(b) != 9; }
+''',
+                'consumer': '''#include "mem.h"
+int consumer_fn(unsigned char *p) { return GA(p) + GB(p); }
+int main(void) { unsigned char b[2] = {5, 7}; return consumer_fn(b) != 12; }
+''',
+            }
+            for stem, text in sources.items():
+                code = root / f'{stem}.c'
+                code.write_text(text)
+                binary = root / f'{stem}_unit'
+                profile = root / f'{stem}.profraw'
+                merged = out / f'{stem}.profdata'
+                flags = [f'-fcoverage-prefix-map={root}=/source']
+                subprocess.run([native._tool('clang'), '-O0', '-g', '-fcoverage-mapping',
+                                '-fprofile-instr-generate', *flags, code, '-o', binary], check=True)
+                subprocess.run([binary], env=dict(os.environ, LLVM_PROFILE_FILE=str(profile)), check=True)
+                subprocess.run([native._tool('llvm-profdata'), 'merge', '-sparse', profile, '-o', merged], check=True)
+                (out / f'{stem}.llvm.json').write_bytes(subprocess.check_output(
+                    [native._tool('llvm-cov'), 'export', binary, f'-instr-profile={merged}']))
+                (out / f'{stem}.ast.json').write_bytes(subprocess.check_output(
+                    [native._tool('clang'), '-fsyntax-only', '-Xclang', '-ast-dump=json', *flags, code]))
+            saved = native.HEADER_TARGETS.get('mem.h')
+            native.HEADER_TARGETS['mem.h'] = 'owner'
+            try:
+                records = native.normalize(root, out, ['mem.h', 'owner.c', 'consumer.c'], 'clang18')
+            finally:
+                if saved is None:
+                    del native.HEADER_TARGETS['mem.h']
+                else:
+                    native.HEADER_TARGETS['mem.h'] = saved
+            self.assertEqual(set(records), {'mem.h', 'owner.c', 'consumer.c'})
+            self.assertEqual({p[0]: p[-1] for p in records['mem.h']['lines']},
+                             {1: 1, 2: 1, 3: 1, 4: 2, 5: 1})
+            self.assertEqual(len(records['mem.h']['functions']), 1)
+            self.assertTrue(records['mem.h']['functions'][0][4].endswith('align2'))
+            self.assertEqual(records['mem.h']['functions'][0][-1], 1)

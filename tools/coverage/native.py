@@ -367,8 +367,39 @@ def _address_macros(source, consumer, file, data):
                    "branches": "Mask and shift expressions have no conditional operators"}}
 
 
+def _consumer_outside_points(file, data, source):
+    # Outside-body macro expansion lines of this file as instantiated by a
+    # non-owner TU. The designated owner TU supplies functions/branches
+    # and its own lines; other consumers only contribute these disjoint
+    # (or separately counted) definition-span line points to the record.
+    expansions = Counter()
+    spans = []
+    for function in data["functions"]:
+        if function["filenames"][0] == file["filename"] and function["regions"]:
+            body = _span(function["regions"][0])
+            spans.append((body[0], body[2]))
+        for region in function["regions"]:
+            if (region[5] and function["filenames"][region[5]] == file["filename"]
+                    and region[7] == 0):
+                for line in range(region[0], region[2] + 1):
+                    expansions[line] += region[4]
+    if not expansions:
+        return {}
+    segment_lines = {segment[0] for segment in file["segments"]}
+    excluded = _directive_lines(source) - segment_lines
+    lines, directives = _line_points(file["segments"], len(source.splitlines()), excluded)
+    outside = {line: hits for line, hits in expansions.items()
+               if not any(start <= line <= end for start, end in spans)}
+    if outside:
+        present = {p[0]: p[-1] for p in lines + directives}
+        if {line: present.get(line) for line in outside} != outside:
+            raise ValueError("Inconsistent macro expansion counts in consumer TU")
+    return {p[0]: p[-1] for p in lines if p[0] in outside}
+
+
 def normalize(root: Path, out: Path, paths: list[str], variant: str) -> dict:
     records = {}
+    pending = {}
     cpu = variant.endswith("-interpreter")
     targets = {} if cpu else _targets(paths, variant)
     for target in (["interpreter"] if cpu else targets):
@@ -397,6 +428,11 @@ def normalize(root: Path, out: Path, paths: list[str], variant: str) -> dict:
         for file in data["files"]:
             path = file["filename"].removeprefix("/source/")
             if path in HEADER_TARGETS and target != HEADER_TARGETS[path]:
+                if path in paths:
+                    merged = _consumer_outside_points(file, data, (root / path).read_bytes())
+                    acc = pending.setdefault(path, Counter())
+                    for line, hits in merged.items():
+                        acc[line] += hits
                 continue
             if path in ADDRESS_HEADERS and target == ADDRESS_HEADERS[path]:
                 records[path] = _address_macros((root / path).read_bytes(),
@@ -421,6 +457,23 @@ def normalize(root: Path, out: Path, paths: list[str], variant: str) -> dict:
                                  "na": {"lines": "Macro-only on this target; no emitted sites",
                                         "functions": "Macro-only on this target; no emitted sites",
                                         "branches": "Macro-only on this target; no emitted sites"}}
+    for path, acc in pending.items():
+        if not acc:
+            continue
+        if path not in records:
+            raise ValueError(f"Missing designated owner TU record for {path}")
+        record = records[path]
+        if "unmeasured" in record:
+            continue
+        lines = {p[0]: p for p in record["lines"]}
+        for line, hits in acc.items():
+            if line in lines:
+                lines[line][-1] += hits
+            else:
+                lines[line] = [line, 0, line, 0, "line", hits]
+        record["lines"] = [lines[line] for line in sorted(lines)]
+        if record["lines"]:
+            record["na"].pop("lines", None)
     return records
 
 
