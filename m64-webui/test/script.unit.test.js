@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const test = require('node:test');
 const vm = require('node:vm');
 const { gzipSync } = require('node:zlib');
@@ -2140,4 +2141,194 @@ test('cache entries with no available name or metadata retain their bytes and di
     await sent;
     assert.equal(app.rom_name, '');
     assert.equal(app.romSource, 'catalog');
+});
+
+test('without netplay the ROM loading lifecycle completes locally and the generated wasm end-of-frame callback is a no-op', async t => {
+    const { dom, app, id, events, messages } = await setup(t);
+    app.netplay = null;
+    assert.equal(app.beginRomLoad('Reading solo.z64'), true);
+    assert.equal(id('romLoadingTitle').textContent, 'Starting game');
+    assert.equal(id('btnPlayGame').disabled, true);
+    app.updateGameBootProgress('Checking', 40, 'verify');
+    assert.equal(id('romLoadingMessage').textContent, 'Checking');
+    assert.equal(id('romLoadingDetail').textContent, 'verify');
+    assert.equal(id('romLoadingPercent').textContent, '40%');
+    assert.equal(id('romLoadingProgress').getAttribute('aria-valuenow'), '40');
+    assert.equal(events.some(([name]) => name === 'watchdog'), false);
+    app.endRomLoad();
+    assert.equal(app.romLoadInProgress, false);
+    assert.equal(id('romLoadingOverlay').hidden, true);
+    app.failRomLoad('Broken ROM');
+    assert.equal(app.rivetsData.lblError, 'Broken ROM');
+    assert.deepEqual(messages.at(-1), ['error', 'Broken ROM']);
+    assert.equal(id('romLoadingOverlay').dataset.state, 'error');
+    assert.equal(events.some(([name]) => name === 'cancel'), false);
+    let picks = 0;
+    id('file-upload').onclick = () => picks++;
+    app.requestRomLoad();
+    assert.equal(picks, 1);
+    assert.equal(messages.some(([, text]) => /Only the room host/.test(text)), false);
+    // Production caller: end-of-frame EM_ASM in code/mymain.cpp emits
+    // myApp.localCallback(); dist/n64wasm.js ships it as the ASM_CONSTS
+    // entry function(){myApp.localCallback()}. Loading the whole glue
+    // aborts this realm (no wasm fetch), so evaluate that exact
+    // generated function in the DOM VM and invoke it with no arguments.
+    const glue = fs.readFileSync('m64-webui/dist/n64wasm.js', 'utf8');
+    const generated = glue.match(/function\(\)\{myApp\.localCallback\(\)\}/g);
+    assert.deepEqual(generated, ['function(){myApp.localCallback()}']);
+    const localCallback = vm.runInContext(`(${generated[0]})`, dom.getInternalVMContext());
+    assert.equal(typeof localCallback, 'function');
+    assert.equal(localCallback(), undefined);
+    assert.equal(app.romLoadInProgress, false);
+    assert.equal(app.rivetsData.lblError, 'Broken ROM');
+});
+
+test('without netplay an uploaded ROM starts the local emulator instead of a room change', async t => {
+    const { app, w, events } = await setup(t);
+    const pending = readers(w);
+    const launches = [];
+    app.LoadEmulator = bytes => launches.push([...bytes]);
+    app.netplay = null;
+    const target = { files: [{ name: 'solo.n64' }], value: 'picked' };
+    app.uploadRom({ currentTarget: target });
+    assert.equal(target.value, '');
+    const reader = pending.shift();
+    reader.result = new w.Uint8Array([7, 8]).buffer;
+    reader.onload();
+    assert.deepEqual(launches, [[7, 8]]);
+    assert.equal(app.rom_name, 'solo.n64');
+    assert.equal(events.some(([name]) => name === 'room'), false);
+});
+
+test('without netplay a stored state renders an enabled Load button and loads locally, with a fallback toast for a falsy load error', async t => {
+    const { app, data, id, w, files, mod, messages, events } = await setup(t);
+    app.netplay = null;
+    app.rom_name = 'game.z64';
+    assert.equal(app.saveStateRomKey(), 'game.z64');
+    app.rom_name = '';
+    assert.equal(app.saveStateRomKey(), 'unknown-rom');
+    app.rom_name = 'game.z64';
+    data.beforeEmulatorStarted = true;
+    await app.storeManagedSaveState([1, 2], 'slot');
+    const [state] = await app.managedSaveStates(true);
+    assert.equal(state.name, 'slot');
+    assert.equal(state.romKey, 'game.z64');
+    assert.equal(state.romHash, '');
+    const load = id('saveStateList').querySelector('.btn-primary');
+    assert.equal(load.disabled, false);
+    assert.equal(load.title, '');
+    data.beforeEmulatorStarted = false;
+    const writeFile = w.FS.writeFile;
+    w.FS.writeFile = () => { throw null; };
+    const failed = nextCall(app, 'loadManagedSaveState');
+    load.click();
+    await assert.rejects(failed, error => error === null);
+    assert.deepEqual(messages.at(-1), ['error', 'Could not load that state']);
+    assert.ok(events.some(([kind, text]) => kind === 'error' && text === 'Could not load save state'));
+    w.FS.writeFile = writeFile;
+    await app.loadManagedSaveState(state.key);
+    assert.deepEqual([...files.get('/savestate.gz')], [1, 2]);
+    assert.equal(events.filter(([name]) => name === 'unserialize').length, 1);
+    assert.deepEqual(messages.at(-1), ['info', 'State loaded']);
+});
+
+test('a pending startup state without a name loads under the default label', async t => {
+    const { app, w, files, messages } = await setup(t);
+    app.pendingManagedState = { bytes: new w.Uint8Array([3]), name: '' };
+    app.applyPendingManagedState();
+    assert.equal(app.pendingManagedState, null);
+    assert.deepEqual([...files.get('/savestate.gz')], [3]);
+    assert.deepEqual(messages.at(-1), ['info', 'Save state loaded']);
+});
+
+test('replacing the ROM reports the emulator-ready detail when netplay ends during the switch', async t => {
+    const { app, data, id, mod } = await setup(t);
+    data.beforeEmulatorStarted = false;
+    app.rom_name = 'next.z64';
+    mod._neil_load_rom = () => 1;
+    const show = app.showEmulatorCanvas.bind(app);
+    let shown = 0;
+    app.showEmulatorCanvas = () => { show(); shown++; app.netplay = null; };
+    assert.equal(await app.LoadEmulator(new Uint8Array([5])), true);
+    assert.equal(shown, 1);
+    assert.equal(app.netplay, null);
+    assert.equal(id('canvasDiv').style.display, 'block');
+    assert.equal(id('romLoadingDetail').textContent, 'The emulator is ready.');
+    assert.equal(app.romLoadInProgress, false);
+    assert.equal(id('romLoadingOverlay').hidden, true);
+});
+
+test('without netplay ROM caching is skipped, the library is not host-gated, and a cached ROM loads locally', async t => {
+    const { app, data, id, w, net } = await setup(t);
+    const db = await app.openRomDatabase();
+    await put(db, 'N64WASMROMS', { hash: '', fileName: 'blank.z64', bytes: new w.Uint8Array([1]) });
+    const backfilled = await app.listCachedRoms();
+    assert.equal(backfilled[0].hash, '');
+    assert.equal(backfilled[0].fileName, 'blank.z64');
+    assert.equal(backfilled[0].displayName, 'blank.z64');
+    net.romHash = hash;
+    app.rom_name = 'game.z64';
+    app.rom_display_name = 'Local';
+    assert.equal(await app.cacheCurrentRom([4, 3]), true);
+    app.netplay = null;
+    assert.equal(await app.cacheCurrentRom([9]), false);
+    data.moduleInitializing = false;
+    await app.refreshRomLibrary();
+    assert.equal(id('romLibraryStatus').textContent, '2 saved');
+    const button = id('romLibraryList').querySelector(`button[data-cached-rom-hash="${hash}"]`);
+    assert.equal(button.disabled, false);
+    assert.equal(button.title, 'Load Local from this device');
+    const launches = [];
+    app.LoadEmulator = bytes => launches.push([...bytes]);
+    await app.loadCachedRom(hash);
+    assert.deepEqual(launches, [[4, 3]]);
+    assert.equal(app.romSource, 'browser-cache');
+    assert.equal(app.rom_name, 'game.z64');
+});
+
+test('an IndexedDB open error without an error object falls back to a storage message, and a null getAll result resolves as an empty library', async t => {
+    const { app, w } = await setup(t);
+    let openRequest;
+    w.indexedDB = { open() { openRequest = {}; return openRequest; } };
+    app.romDbPromise = null;
+    const opening = app.openRomDatabase();
+    openRequest.error = null;
+    openRequest.onerror();
+    await assert.rejects(opening, /Could not open browser storage/);
+    assert.equal(app.romDbPromise, null);
+    const getAllRequest = {}, cursorRequest = {};
+    const fakeDb = {
+        transaction() {
+            return { objectStore: () => ({ getAll: () => getAllRequest, openCursor: () => cursorRequest }) };
+        }
+    };
+    w.indexedDB = { open() { openRequest = {}; return openRequest; } };
+    const listing = app.listCachedRoms();
+    openRequest.result = fakeDb;
+    openRequest.onsuccess({ target: { result: fakeDb } });
+    const flush = async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); };
+    await flush();
+    getAllRequest.result = null;
+    getAllRequest.onsuccess();
+    await flush();
+    cursorRequest.result = null;
+    cursorRequest.onsuccess();
+    assert.deepEqual(Array.from(await listing), []);
+});
+
+test('without netplay diagnostics persist and settings restore without a panel update', async t => {
+    const { app, data, localStorage, events } = await setup(t, {
+        storage: { 'n64wasm-darkMode': 'true', 'n64wasm-volume': '42' }
+    });
+    app.netplay = null;
+    const panels = () => events.filter(([name]) => name === 'panel').length;
+    const before = panels();
+    app.setDiagnosticsImmediately(true);
+    assert.equal(data.showDiagnostics, true);
+    assert.equal(data.showDiagnosticsTemp, true);
+    assert.equal(localStorage['n64wasm-netplay-diagnostics'], 'true');
+    app.retrieveSettings();
+    assert.equal(data.darkMode, true);
+    assert.equal(data.showDiagnostics, true);
+    assert.equal(panels(), before);
 });

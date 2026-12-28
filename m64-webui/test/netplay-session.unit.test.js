@@ -3038,3 +3038,296 @@ test('deliberate corruption is restricted to a running client and refreshes its 
     assert.equal(corrupted, true);
     assert.equal(el('LocalHash').textContent, hash);
 });
+
+test('join progress works when the app omits its optional loading-status hooks', t => {
+    const { n, app, failures } = fixture(t);
+    delete app.beginLoadingStatus;
+    delete app.completeLoadingStatus;
+    delete app.failLoadingStatus;
+    n.beginJoinProgress('Joining', 'Detail', 25);
+    assert.equal(n.joinProgressActive, true);
+    assert.equal(n.joinProgressPercent, 25);
+    assert.equal(document.getElementById('romLoadingCancel').hidden, false);
+    n.updateJoinProgress('Waiting', '', 10);
+    assert.equal(n.joinProgressPercent, 25);
+    n.completeJoinProgress();
+    assert.equal(n.joinProgressActive, false);
+    assert.equal(n.joinProgressPercent, 100);
+    assert.equal(document.getElementById('romLoadingCancel').hidden, true);
+    n.beginJoinProgress('Retrying');
+    n.failJoinProgress('Host unavailable');
+    assert.equal(n.joinProgressActive, false);
+    assert.ok(!n.returnToRooms);
+    assert.deepEqual(failures, []);
+});
+
+test('an unselected room size is rejected by room validation', async t => {
+    const host = await lobby(t, 'host', [1, 2]);
+    host.el('InputDelay').value = '2';
+    host.el('MaxPlayers').value = '';
+    assert.equal(host.n.validateRoomInputs(), null);
+    assert.match(host.app.rivetsData.lblError, /Room size must be between 2 and 4/);
+    assert.match(host.el('Status').textContent, /Room size must be between 2 and 4/);
+});
+
+test('an unselected room size cannot open a dedicated transport', async t => {
+    const { n, load, el, app, sockets } = fixture(t);
+    await load();
+    el('ServerUrl').value = 'unit.invalid/netplay';
+    el('InputDelay').value = '2';
+    el('MaxPlayers').value = '';
+    await n.connectDedicated('host', null);
+    assert.equal(n.transport, null);
+    assert.deepEqual(sockets, []);
+    assert.match(app.rivetsData.lblError, /Room size must be between 2 and 4/);
+});
+
+test('a room ROM change fails closed when the cache endpoint is not configured', async t => {
+    const { n, peer, el, failures } = await lobby(t);
+    el('ServerUrl').value = '';
+    await n.changeRoomRom(rom, 'Demo.z64');
+    assert.match(failures.at(-1), /rejected the ROM upload/);
+    assert.deepEqual(peer.messages('room_rom_change'), []);
+});
+
+test('recommended input delay falls back through missing delay, player and quality state', async t => {
+    const { n } = await lobby(t, 'host', [1]);
+    n.roomInputDelay = 'later';
+    n.inputDelay = 4;
+    assert.equal(n.recommendedInputDelay(), 4);
+    n.inputDelay = 2.5;
+    assert.equal(n.recommendedInputDelay(), 6);
+    n.roomInputDelay = 3;
+    n.sessionPlayers = null;
+    n.connectionQuality = null;
+    assert.equal(n.recommendedInputDelay(), 3);
+    n.sessionPlayers = [2];
+    n.connectionQuality = new Map([[2, { rtt: 100, jitter: 10 }]]);
+    n.roomInputDelay = 2;
+    n.inputDelay = 2;
+    delete n.fps;
+    // One report: the slowest report is also the second-slowest, and the
+    // missing fps defaults to 60, so ceil((100 + 2*10) / (1000/60)) + 3 = 11.
+    assert.equal(n.recommendedInputDelay(), 11);
+    n.connectionQuality = new Map();
+    n.sessionPlayers = [];
+});
+
+test('join progress works when the optional loading-status app is absent', t => {
+    const { n, app, failures } = fixture(t);
+    const realApp = n.app;
+    n.app = null;
+    n.beginJoinProgress('Joining', 'Detail', 25);
+    assert.equal(n.joinProgressActive, true);
+    assert.equal(n.joinProgressPercent, 25);
+    assert.equal(document.getElementById('romLoadingCancel').hidden, false);
+    n.updateJoinProgress('Waiting', '', 10);
+    assert.equal(n.joinProgressPercent, 25);
+    n.completeJoinProgress();
+    assert.equal(n.joinProgressActive, false);
+    assert.equal(n.joinProgressPercent, 100);
+    assert.equal(document.getElementById('romLoadingCancel').hidden, true);
+    n.beginJoinProgress('Retrying');
+    n.failJoinProgress('Host unavailable');
+    assert.equal(n.joinProgressActive, false);
+    assert.ok(!n.returnToRooms);
+    assert.deepEqual(failures, []);
+    n.app = realApp;
+    assert.equal(app, realApp);
+});
+
+test('a watchdog that fires after progress ended does not fail the session', t => {
+    const { n, tick, failures } = fixture(t);
+    n.beginJoinProgress('Joining');
+    n.joinProgressActive = false;
+    tick(45001);
+    assert.equal(n.state, 'idle');
+    assert.deepEqual(failures, []);
+});
+
+test('module readiness resolves without an app hook and rejects without rivets data', async t => {
+    const { n, app } = fixture(t);
+    const realApp = n.app;
+    n.app = { rivetsData: { moduleInitializing: false } };
+    await n.waitForModuleReady(1000);
+    n.app = null;
+    await assert.rejects(n.waitForModuleReady(1000), /rivetsData/);
+    n.app = realApp;
+    assert.equal(n.app, app);
+});
+
+test('a dedicated invitation with an empty location href publishes no invite URL', t => {
+    const invite = { room, endpoint: 'unit.invalid/netplay',
+        serverUrl: 'https://unit.invalid/netplay' };
+    const { n, tick, sockets, el, inject } = fixture(t, { invite });
+    inject('location', { href: '', hash: '' });
+    tick(1);
+    assert.equal(n.roomInviteUrl, '');
+    assert.equal(el('CopyInvite').disabled, true);
+    assert.match(el('InviteStatus').textContent,
+        /Finding the invited room on its dedicated server/);
+    const list = sockets.at(-1);
+    list.open();
+    assert.deepEqual(list.sent,
+        [{ type: 'room_info_request', room, protocol: 7 }]);
+});
+
+test('a direct invitation with an empty location href publishes no invite URL', async t => {
+    const { n, inject, el } = fixture(t);
+    inject('location', { href: '', hash: '' });
+    await n.joinDirectInvitation(invitation);
+    assert.equal(n.roomInviteUrl, '');
+    assert.equal(el('CopyInvite').disabled, true);
+    assert.equal(el('InviteStatus').textContent,
+        'Joining this private direct invitation…');
+    assert.notEqual(n.pendingDirectTransport, null);
+});
+
+test('a room ROM change proceeds when no cache upload is pending', async t => {
+    const { n, peer, failures } = await lobby(t);
+    n.beginRomCacheUpload = () => null;
+    await n.changeRoomRom(rom, 'Demo.z64');
+    assert.equal(n.romCacheUpload, null);
+    assert.deepEqual(failures, []);
+    const change = peer.messages('room_rom_change').at(-1);
+    assert.equal(change.rom_hash, romHash);
+    assert.equal(change.file_name, 'Demo.z64');
+});
+
+test('a matching loaded ROM joins directly without re-sending cached bytes', async t => {
+    const { n, direct, load, loads } = fixture(t);
+    await load();
+    n.directRomBytes = null;
+    await n.joinDirectInvitation(invitation);
+    const peer = n.pendingDirectTransport;
+    await direct.client.onromoffer(offer);
+    assert.equal(n.transport, peer);
+    assert.equal(peer.updated, undefined);
+    assert.equal(peer.sent[0].room, 1);
+    assert.deepEqual(loads, []);
+});
+
+test('a direct offer callback without a transport leaves the pending peer alone', async t => {
+    const { n, failures } = fixture(t);
+    await n.joinDirectInvitation(invitation);
+    const peer = n.pendingDirectTransport;
+    await n.handleDirectRomOffer(null, offer);
+    assert.equal(peer.readyState, 1);
+    assert.equal(n.pendingDirectTransport, peer);
+    assert.deepEqual(failures, []);
+});
+
+test('direct ROM loading uses fallback names when the transferred offer omits them', async t => {
+    const { n, app, direct, loads } = fixture(t);
+    await n.joinDirectInvitation(invitation);
+    const peer = n.pendingDirectTransport;
+    const transferred = { ...offer };
+    await direct.client.onromoffer(transferred);
+    assert.equal(peer.requested, true);
+    transferred.file_name = '';
+    transferred.game_name = '';
+    await direct.client.onrom(rom, transferred);
+    assert.equal(app.rom_name, 'netplay-game.z64');
+    assert.equal(app.rom_display_name, 'Direct netplay game');
+    assert.deepEqual(loads, [rom]);
+});
+
+test('missing compatibility configs compare as empty and reset the graphics plugin', t => {
+    const { n, app } = fixture(t);
+    n.compatibilityHello = () => ({ type: 'hello', protocol: 7, rom_hash: romHash });
+    const differences = n.compatibilityDifferences({
+        protocol: 7, rom_hash: romHash, build_id: 'other-build',
+        expansion_pak: true, rdram_size: 0x800000,
+        config: { core: 'cached_interpreter', gfx_plugin: 'rice',
+            cheats: [], input_delay: 2 } });
+    const graphics = differences.find(difference =>
+        difference.label === 'graphics plugin');
+    assert.equal(graphics.local, undefined);
+    assert.equal(graphics.remote, 'rice');
+    assert.match(n.compatibilityError(differences),
+        /graphics plugin differs \(reported values: missing vs rice\)/);
+    app.rivetsData.forceAngry = true;
+    app.rivetsData.ricePlugin = true;
+    n.applyRoomCompatibility({}, [{ label: 'graphics plugin' }]);
+    assert.equal(app.rivetsData.forceAngry, false);
+    assert.equal(app.rivetsData.ricePlugin, false);
+    assert.equal(app.rivetsData.pluginTemp, 'glide');
+    assert.equal(localStorage.getItem('n64wasm-ricePlugin'), 'false');
+});
+
+test('a stale room-list timer does not fail a replaced list socket', async t => {
+    const { n, el, sockets, tick, load, failures } = fixture(t);
+    await load();
+    n.showPanel();
+    const first = sockets[0];
+    first.open();
+    assert.equal(first.sent[0].type, 'room_list_request');
+    n.roomListSocket = new Peer();
+    tick(5000);
+    assert.equal(n.roomListSocket.readyState, 0);
+    assert.doesNotMatch(el('RoomListStatus').textContent, /timed out/);
+    assert.deepEqual(failures, []);
+});
+
+test('closing a transport while idle stays idle without a disconnect diagnostic', async t => {
+    const { n, peer, enabled, diagnostics } = await lobby(t, 'client');
+    n.completeJoinProgress();
+    n.setState('idle');
+    peer.onclose({});
+    assert.equal(n.state, 'idle');
+    assert.equal(n.transport, null);
+    assert.equal(enabled.at(-1), 0);
+    assert.equal(diagnostics.flat().some(part =>
+        String(part).includes('netplay lobby disconnected')), false);
+});
+
+test('a pause without a message still pauses a running host', async t => {
+    const { n, peer } = await running(t);
+    n.onPause(null);
+    assert.equal(n.state, 'paused');
+    peer.receive('pause', { player: 2 });
+    assert.equal(n.state, 'paused');
+});
+
+test('a repair acknowledgement without a pending checkpoint still resumes', async t => {
+    const { n, peer } = await running(t);
+    n.startRunning(15, false);
+    assert.equal(n.synchronizeManagedState(), true);
+    assert.equal(n.pendingRepairCheckpoint.frame, 15);
+    n.pendingRepairCheckpoint = null;
+    peer.receive('state_sync_ack', { player: 2, frame: 15, hash, ok: true });
+    assert.equal(n.stats.successfulResyncs, 1);
+    assert.deepEqual(peer.messages('resume'),
+        [{ type: 'resume', frame: 15, initial: false, input_delay: 2 }]);
+    assert.equal(n.state, 'running');
+    assert.equal(n.confirmedCheckpoint, null);
+});
+
+test('errors are visible when the app or its rivets data is omitted', async t => {
+    const { n, peer, app, el } = await lobby(t);
+    el('StatsBar').remove();
+    el('DirectDiagnostics').remove();
+    const realApp = n.app;
+    n.app = {};
+    peer.receive('error', { message: 'boom without rivets data' });
+    assert.equal(n.state, 'error');
+    assert.equal(el('Status').textContent, 'error: boom without rivets data');
+    assert.equal(realApp.rivetsData.lblError, undefined);
+    n.app = null;
+    peer.receive('error', { message: 'boom without an app' });
+    assert.equal(n.state, 'error');
+    assert.equal(el('Status').textContent, 'error: boom without an app');
+    n.app = realApp;
+    assert.equal(n.app, app);
+});
+
+test('a stalled frame with no missing list still names a peer in the status', async t => {
+    const { n, tick, animate, el } = await running(t, 'host', [1, 2, 3]);
+    tick(101);
+    animate();
+    assert.equal(n.waitingForInput, true);
+    n.missingInputPlayers = [];
+    n.updatePanel(false, true);
+    assert.equal(el('Status').textContent,
+        'network catch-up — missing a peer packet for frame 0');
+});

@@ -1337,3 +1337,172 @@ test('a follower reports capability failure to the new host and announcement fai
     assert.deepEqual(errors.map(error => error.message), ['capabilities', 'host_hello']);
     assert.equal(socket.role, 'host');
 });
+
+test('election without a signaling provider fails closed instead of waiting', t => {
+    const { socket, room, send, ctl, closes } = client(t);
+    send(join);
+    ctl.onMessage({ type: 'room_join', ...settings }, host);
+    socket.provider = null;
+    room.onPeerLeave('owner');
+    t.mock.timers.tick(100);
+    assert.deepEqual(closes, [{ type: 'close', reason: 'host_disconnected' }]);
+    assert.equal(socket.readyState, 3);
+    assert.equal(socket.role, 'client');
+});
+
+test('handoff adoption without a signaling provider leaves the roster unchanged', t => {
+    const { socket, send } = open(t, 'host');
+    send(create);
+    const session = socket.hostSession;
+    const original = session.summary();
+    socket.provider = null;
+    assert.equal(session.adoptHandoff(handoff), false);
+    assert.deepEqual(session.summary(), original);
+});
+
+test('promotion without a provider or self identity fails closed despite holding the ROM', t => {
+    for (const provider of [null, {}]) {
+        const { socket, send, ctl, closes } = client(t);
+        send(join);
+        socket.updateRom(game, Uint8Array.of(4));
+        ctl.onMessage({ type: 'room_started', ...settings }, host);
+        socket.provider = provider;
+        socket.promoteToDirectHost();
+        assert.deepEqual(closes, [{ type: 'close', reason: 'host_disconnected' }]);
+        assert.equal(socket.role, 'client');
+        assert.equal(socket.hostSession, null);
+    }
+});
+
+test('host handoff promotion without a provider or self identity reports the missing ROM takeover', t => {
+    for (const provider of [null, {}]) {
+        const { socket, errors } = client(t);
+        socket.updateRom(game, Uint8Array.of(4));
+        socket.provider = provider;
+        socket.promoteForHostHandoff(handoff);
+        assert.match(errors.pop().message, /cannot take over the direct room/);
+        assert.equal(socket.role, 'client');
+        assert.equal(socket.hostSession, null);
+    }
+});
+
+test('handoff notice and commit are not mistaken for self when the provider is missing', t => {
+    const { socket, boot, sent, statuses, reports } = client(t);
+    socket.provider = null;
+    boot.onMessage({ type: 'host_handoff_notice', new_host: 'guest-peer', payload: handoff }, host);
+    assert.match(statuses.at(-1), /transferring control/);
+    assert.deepEqual(sent, []);
+    boot.onMessage({ type: 'host_handoff_commit', new_host: 'guest-peer' }, host);
+    assert.equal(socket.hostId, 'guest-peer');
+    assert.equal(socket.role, 'client');
+    assert.equal(reports.at(-1).stage, 'host_migrated');
+    assert.deepEqual(sent.map(packet => [packet.target, packet.data.type]),
+        [['guest-peer', 'capabilities']]);
+});
+
+test('host swap without a provider identity names the generated roster entries in assignments', t => {
+    const { socket, send, sent } = runningWithGuests(t);
+    socket.hostSession.playerNames.delete(3);
+    socket.provider = null;
+    send({ type: 'player_move', player: 1, target: 2 });
+    const notice = sent.find(packet => packet.data.type === 'host_handoff_notice');
+    assert.ok(notice);
+    assert.equal(notice.data.new_host, 'guest');
+    assert.deepEqual(notice.data.payload.assignments.map(a => [a.peer_id, a.player, a.name]), [
+        ['', 2, 'Player_1'], ['guest', 1, 'guest'], ['other', 3, 'Player_3']
+    ]);
+    assert.deepEqual(notice.data.payload.summary.player_list, [
+        { player: 1, name: 'guest' }, { player: 2, name: 'Player_1' }, { player: 3, name: 'Player_3' }
+    ]);
+});
+
+test('host swap with a provider lacking a self identity uses an empty self peer id', t => {
+    const { socket, room, send, ctl, sent } = open(t, 'host');
+    send(create);
+    room.onPeerJoin('guest');
+    ctl.onMessage(join, guest);
+    sent.length = 0;
+    socket.provider = {};
+    send({ type: 'player_move', player: 1, target: 2 });
+    const notice = sent.find(packet => packet.data.type === 'host_handoff_notice');
+    assert.ok(notice);
+    assert.deepEqual(notice.data.payload.assignments.map(a => [a.peer_id, a.player, a.name]), [
+        ['', 2, 'Player_1'], ['guest', 1, 'Player_2']
+    ]);
+});
+
+test('summary and guest moves fall back to generated names for players without a stored name', t => {
+    const { socket, send, sent, messages } = runningWithGuests(t);
+    const session = socket.hostSession;
+    session.playerNames.delete(2);
+    send({ type: 'player_settings', player_name: 'Host' });
+    const update = sent.filter(packet => packet.data.type === 'room_update').at(-1);
+    assert.deepEqual(update.data.player_list, [
+        { player: 1, name: 'Host' }, { player: 2, name: 'Player_2' }, { player: 3, name: 'other' }
+    ]);
+    session.playerNames.delete(3);
+    send({ type: 'player_move', player: 2, target: 3 });
+    assert.equal(messages.at(-1).type, 'room_started');
+    assert.deepEqual(messages.at(-1).player_list, [
+        { player: 1, name: 'Host' }, { player: 2, name: 'Player_3' }, { player: 3, name: 'Player_2' }
+    ]);
+    assert.deepEqual(sent.filter(packet => packet.data.type === 'player_assignment')
+        .map(packet => [packet.target, packet.data.player]), [['other', 2], ['guest', 3]]);
+});
+
+test('admitting a peer without a join message assigns the generated name', t => {
+    const { socket, room, send, sent } = open(t, 'host');
+    send(create);
+    room.onPeerJoin('direct-peer');
+    socket.hostSession.admitPeer('direct-peer', null);
+    const joined = sent.find(packet => packet.target === 'direct-peer' && packet.data.type === 'room_join');
+    assert.ok(joined);
+    assert.equal(joined.data.player, 2);
+    assert.deepEqual(joined.data.player_list, [
+        { player: 1, name: 'Player_1' }, { player: 2, name: 'Player_2' }
+    ]);
+    assert.deepEqual(socket.hostSession.connectedPlayers(), [1, 2]);
+});
+
+test('a peer leaving a session without a room removes the slot without publishing updates', t => {
+    const { socket, room, send, ctl, sent, messages } = open(t, 'host');
+    send(create);
+    room.onPeerJoin('guest');
+    ctl.onMessage(join, guest);
+    const session = socket.hostSession;
+    assert.deepEqual(session.connectedPlayers(), [1, 2]);
+    session.room = null;
+    sent.length = 0;
+    messages.length = 0;
+    room.onPeerLeave('guest');
+    assert.deepEqual(sent, []);
+    assert.deepEqual(messages, []);
+    assert.equal(session.peerPlayers.has('guest'), false);
+    assert.equal(session.playerNames.has(2), false);
+});
+
+test('a host with only ROM metadata offers it on join but sends no binary until bytes arrive', async t => {
+    const { socket, room, boot, sent, statuses } = open(t, 'host', { romOffer: game });
+    room.onPeerJoin('guest');
+    assert.deepEqual(sent, [
+        { channel: 'n64boot', target: 'guest', data: { type: 'host_hello' } },
+        { channel: 'n64boot', target: 'guest', data: { type: 'rom_offer', ...game } }
+    ]);
+    boot.onMessage({ type: 'request_rom' }, guest);
+    await nextTurn();
+    assert.equal(sent.some(packet => packet.channel === 'n64rom'), false);
+    assert.equal(sent.length, 2);
+    const bytes = Uint8Array.of(9, 8, 7);
+    socket.updateRom(game, bytes);
+    boot.onMessage({ type: 'request_rom' }, guest);
+    await nextTurn();
+    const packet = sent.at(-1);
+    assert.equal(packet.channel, 'n64rom');
+    assert.equal(packet.target, 'guest');
+    assert.deepEqual(packet.data, bytes);
+    assert.deepEqual(packet.metadata, {
+        encoding: 'identity', uncompressed_size: bytes.byteLength,
+        rom_hash: game.rom_hash, file_name: game.file_name, game_name: game.game_name
+    });
+    assert.match(statuses.at(-1), /ROM transfer complete/);
+});

@@ -900,8 +900,8 @@ class N64Netplay {
             this.setError('Input delay must be an integer from 0 to 30.');
             return null;
         }
-        if (!Number.isInteger(maxPlayers) ||
-            maxPlayers < 2 || maxPlayers > 4) {
+        /* The select only yields 2, 3 or 4, or '' when nothing is selected. */
+        if (!(maxPlayers >= 2 && maxPlayers <= 4)) {
             this.setError('Room size must be between 2 and 4 players.');
             return null;
         }
@@ -2772,8 +2772,7 @@ class N64Netplay {
             this.setError('Input delay must be an integer from 0 to 30.');
             return;
         }
-        if (!Number.isInteger(maxPlayers) ||
-            maxPlayers < 2 || maxPlayers > 4) {
+        if (!(maxPlayers >= 2 && maxPlayers <= 4)) {
             this.setError('Room size must be between 2 and 4 players.');
             return;
         }
