@@ -104,10 +104,12 @@ def _ast_sites(ast, source, path):
     def span(node):
         begin = node["range"]["begin"]
         end = node["range"]["end"]
-        # A literal such as NULL ends at the invocation, not its definition
-        # in the system headers. Executable expansions are checked separately.
-        begin = begin.get("expansionLoc", begin)
-        end = end.get("expansionLoc", end)
+        # A whole macro-generated body is mapped to its spelling and
+        # discriminated by function name; a literal like NULL instead ends
+        # at the call-site token, not the definition in a system header.
+        location = "spellingLoc" if node["kind"] == "CompoundStmt" else "expansionLoc"
+        begin = begin.get(location, begin)
+        end = end.get(location, end)
         return (*coordinate(begin["offset"]), *coordinate(end["offset"] + end["tokLen"]))
 
     def decisions(node):
@@ -173,6 +175,8 @@ HEADER_TARGETS = {
     "m64-webui/code/src/Graphics/3dmath.h": "3dmaths",
     "m64-webui/code/src/libretro-common/include/retro_miscellaneous.h": "3dmaths",
     "m64-webui/code/src/mupen64plus-core/src/main/util.h": "config",
+    "m64-webui/code/src/mupen64plus-core/src/dd/dd_controller.h": "netplay",
+    "m64-webui/code/src/mupen64plus-core/src/r4300/mi_controller.h": "mi_controller",
 }
 
 
@@ -256,6 +260,14 @@ def _normalize_file(file, bodies, data, source):
                 raise ValueError("Inconsistent macro expansion counts")
             values = [p for p in values if p[0] not in outside]
         summary = file["summary"][metric]
+        if metric == "functions":
+            # LLVM groups functions spelled at the same macro definition.
+            # Keep every named instantiation so a sibling cannot hide a miss.
+            sites = {tuple(p[:4]) for p in values}
+            hit = {tuple(p[:4]) for p in values if p[-1] > 0}
+            if len(sites) != summary["count"] or len(hit) != summary["covered"]:
+                raise ValueError("LLVM function sites do not reconcile")
+            summary = file["summary"]["instantiations"]
         if (len(values) != summary["count"]
                 or any(type(point[-1]) is not int or point[-1] < 0 for point in values)
                 or sum(point[-1] > 0 for point in values) != summary["covered"]):

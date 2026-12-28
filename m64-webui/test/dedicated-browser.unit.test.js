@@ -71,7 +71,7 @@ test('failed fallback before subscription leaves a closed transport', async t =>
     assert.throws(() => transport.send('discard'), /not open/);
 });
 
-function sessionFixture(t) {
+function sessionFixture(t, { preload = true } = {}) {
     const shutdown = Promise.withResolvers();
     const writes = [];
     const closed = [];
@@ -87,7 +87,7 @@ function sessionFixture(t) {
             }
         }) };
         const readable = new ReadableStream({ start(controller) {
-            controller.enqueue(bytes.buffer);
+            if (preload) controller.enqueue(bytes.buffer);
             controller.close();
         } });
         return { readable, writable };
@@ -103,6 +103,40 @@ function sessionFixture(t) {
     const transport = new Transport('relay.example');
     return { transport, start: queue.shift(), shutdown, writes, closed };
 }
+
+test('closing from a packet listener stops each reader before consuming the next packet', async t => {
+    for (const datagram of [false, true]) {
+        for (const remote of [false, true]) {
+            const { transport, start, shutdown } = sessionFixture(t, { preload: false });
+            await start();
+            const closed = Promise.withResolvers();
+            transport.onclose = closed.resolve;
+            const session = transport.session;
+            const messages = [];
+            transport.onmessage = ({ data }) => {
+                messages.push(data);
+                if (remote) transport.webTransportClosed(session, { closeCode: 43, reason: 'EOF' });
+                else transport.close(43, 'EOF');
+            };
+            const packets = new ReadableStream({ start(controller) {
+                for (const id of [1, 2]) {
+                    controller.enqueue(datagram ?
+                        new TextEncoder().encode(JSON.stringify({ type: 'latency_ping', id })) :
+                        Uint8Array.of(1, 0, 0, 0, 1, 64 + id));
+                }
+                controller.close();
+            } });
+            if (datagram) await transport.readWebTransportDatagrams(packets, session);
+            else await transport.readWebTransport(packets, session);
+            assert.equal((await closed.promise).code, 43);
+            assert.deepEqual(messages, [datagram ? '{\"type\":\"latency_pong\",\"id\":1}' : 'A']);
+            assert.equal(packets.locked, false);
+            const remaining = await packets.getReader().read();
+            assert.equal(remaining.done, false);
+            shutdown.resolve({});
+        }
+    }
+});
 
 test('invalid framing before error subscription closes and releases the reader', async t => {
     const { transport, start } = sessionFixture(t);

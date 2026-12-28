@@ -10,6 +10,18 @@ from units import _audio
 
 
 class AssemblyControls(unittest.TestCase):
+    def test_debug_info_must_not_change_inline_instructions(self):
+        audio = Path(__file__).resolve().parents[2] / 'code/src/libretro-common/audio/conversion'
+        for variant in isa.ARM:
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as work:
+                report = isa._assemble(audio, 'float_to_s16_neon.c', variant, Path(work))
+                code, _, _, _, entries = isa._decode(report)
+                report['runs'] = [_audio(entries[0], code, 8)]
+                self.assertEqual([p[-1] for p in isa._points(report)['branches']], [0, 1])
+                report['listing'] = report['listing'].replace(code[0:4][::-1].hex(), '00000000', 1)
+                with self.assertRaisesRegex(ValueError, 'changed the instruction stream'):
+                    isa._points(report)
+
     def test_short_buffer_does_not_cover_loop_or_unused_entries(self):
         audio = Path(__file__).resolve().parents[2] / 'code/src/libretro-common/audio/conversion'
         for variant in isa.ARM:
