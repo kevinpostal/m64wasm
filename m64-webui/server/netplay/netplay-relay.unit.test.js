@@ -312,6 +312,8 @@ test('invalid create and matchmake requests do not reserve a room or a slot', (t
         for (const value of values) peer.expectError({ ...create, [field]: value }, reason);
     }
     peer.expectError({ ...join, matchmake: true }, /game name/);
+    peer.expectError({ ...create, create: false, matchmake: true, player_name: '   ' }, /Player name/);
+    peer.expectError({ ...join, player_name: '!' }, /Player name/);
     assert.deepEqual(request('GET', '/').body, {
         service: 'n64wasm-netplay-relay', protocol: 7, rom_cache_enabled: false, rooms: 0, available_rooms: []
     });
