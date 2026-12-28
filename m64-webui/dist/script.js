@@ -1293,7 +1293,6 @@ class MyClass {
 
     saveStateLocal(){
         console.log('saveStateLocal');
-        this.rivetsData.noLocalSave = false;
         Module._neil_serialize();
     }
 
@@ -1642,14 +1641,27 @@ class MyClass {
         myClass.loadFromDatabase();
     }
 
+    getIndexedDB() {
+        const factory = window.indexedDB;
+        if (!factory)
+            throw new Error('IndexedDB is unavailable');
+        return factory;
+    }
+
     openRomDatabase() {
-        if (!window.indexedDB)
-            return Promise.reject(new Error('IndexedDB is unavailable'));
-        if (this.romDbPromise)
-            return this.romDbPromise;
+        // Accessing the factory or opening the database can throw before
+        // IndexedDB returns a request. Don't cache a failed attempt.
+        let request;
+        try {
+            const factory = this.getIndexedDB();
+            if (this.romDbPromise)
+                return this.romDbPromise;
+            request = factory.open('N64WASMDB', 3);
+        } catch (error) {
+            return Promise.reject(error);
+        }
 
         this.romDbPromise = new Promise((resolve, reject) => {
-            const request = indexedDB.open('N64WASMDB', 3);
             request.onupgradeneeded = (event) => {
                 const db = event.target.result;
                 if (!db.objectStoreNames.contains('N64WASMSTATES'))
@@ -2006,16 +2018,21 @@ class MyClass {
         });
     }
 
-    findInDatabase() {
-
-        if (!window.indexedDB) {
-            console.log('indexedDB not available');
+    openSaveDatabase(onSuccess, onError) {
+        let request;
+        try {
+            request = this.getIndexedDB().open('N64WASMDB');
+        } catch (error) {
+            onError(error);
             return;
         }
-        
-        var request = indexedDB.open('N64WASMDB');
-        request.onsuccess = function (ev) {
-            var db = ev.target.result;
+        request.onsuccess = () => onSuccess(request.result);
+        request.onerror = () => onError(request.error);
+    }
+
+    findInDatabase() {
+        this.rivetsData.noLocalSave = true;
+        this.openSaveDatabase((db) => {
             var romStore = db.transaction("N64WASMSTATES", "readwrite").objectStore("N64WASMSTATES");
             try {
                 romStore.openCursor().onsuccess = function (ev) {
@@ -2034,52 +2051,36 @@ class MyClass {
                 console.log('error reading keys');
                 console.log(error);
             }
-        }
+        }, (error) => console.warn('Browser save database unavailable', error));
     }
 
     async LoadSram() {
         const game = this.rom_name;
-        return new Promise(function (resolve, reject) {
-            var request = indexedDB.open('N64WASMDB');
-            try
-            {
-                request.onsuccess = function (ev) {
-                    var db = ev.target.result;
-                    var romStore = db.transaction("N64WASMSTATES", "readwrite").objectStore("N64WASMSTATES");
-                    var rom = romStore.get(game + '.sram');
-                    rom.onsuccess = function (event) {
-                        if (rom.result)
-                        {
-                            let byteArray = rom.result; //Uint8Array
-                            FS.writeFile('/game.savememory', byteArray);
-                        } else if (FS.analyzePath('/game.savememory').exists) {
-                            // MEMFS survives a ROM switch, even for a fresh game.
-                            FS.unlink('/game.savememory');
-                        }
-                        resolve();
-                    };
-                    rom.onerror = function (event) {
-                        reject();
+        return new Promise((resolve, reject) => {
+            this.openSaveDatabase((db) => {
+                const romStore = db.transaction('N64WASMSTATES', 'readwrite')
+                    .objectStore('N64WASMSTATES');
+                const rom = romStore.get(game + '.sram');
+                rom.onsuccess = () => {
+                    if (rom.result) {
+                        FS.writeFile('/game.savememory', rom.result);
+                    } else if (FS.analyzePath('/game.savememory').exists) {
+                        // MEMFS survives a ROM switch, even for a fresh game.
+                        FS.unlink('/game.savememory');
                     }
-                }
-                request.onerror = function (ev) {
-                    reject();
-                }
-            }catch(error){
-                reject();
-            }
+                    resolve();
+                };
+                rom.onerror = () => reject();
+            }, reject);
         });
-
     }
 
     SaveSram(game, data) {
         game = game || this.activeRomName || this.rom_name;
         data = data || FS.readFile('/game.savememory');
 
-        return new Promise(function (resolve) {
-            var request = indexedDB.open('N64WASMDB');
-            request.onsuccess = function (ev) {
-                var db = ev.target.result;
+        return new Promise((resolve) => {
+            this.openSaveDatabase((db) => {
                 var romStore = db.transaction("N64WASMSTATES", "readwrite").objectStore("N64WASMSTATES");
                 var addRequest = romStore.put(data, game + '.sram');
                 addRequest.onsuccess = function () {
@@ -2091,48 +2092,36 @@ class MyClass {
                     console.log(event);
                     resolve(false);
                 };
-            };
-            request.onerror = function (event) {
+            }, (error) => {
                 console.log('error opening SRAM database');
-                console.log(event);
+                console.log(error);
                 resolve(false);
-            };
+            });
         });
-
     }
 
     saveToDatabase(data) {
-
-        if (!window.indexedDB) {
-            console.log('indexedDB not available');
-            return;
-        }
-        
-        console.log('save to database called: ', data.length);
-
-        var request = indexedDB.open('N64WASMDB');
-        request.onsuccess = function (ev) {
-            var db = ev.target.result;
-            var romStore = db.transaction("N64WASMSTATES", "readwrite").objectStore("N64WASMSTATES");
-            var addRequest = romStore.put(data, myClass.rom_name);
-            addRequest.onsuccess = function (event) {
-                console.log('data added');
+        const game = this.rom_name;
+        const failed = (error) => {
+            console.log('error adding data');
+            console.log(error);
+            toastr.error('Could not save state');
+        };
+        this.openSaveDatabase((db) => {
+            const transaction = db.transaction('N64WASMSTATES', 'readwrite');
+            transaction.objectStore('N64WASMSTATES').put(data, game);
+            transaction.oncomplete = () => {
+                if (this.rom_name === game)
+                    this.rivetsData.noLocalSave = false;
                 toastr.info('State Saved');
-                window["myApp"].showToast("State Saved");
+                this.showToast('State Saved');
             };
-            addRequest.onerror = function (event) {
-                console.log('error adding data');
-                console.log(event);
-            };
-        }
+            transaction.onabort = () => failed(transaction.error);
+        }, failed);
     }
 
-
     loadFromDatabase() {
-
-        var request = indexedDB.open('N64WASMDB');
-        request.onsuccess = function (ev) {
-            var db = ev.target.result;
+        this.openSaveDatabase((db) => {
             var romStore = db.transaction("N64WASMSTATES", "readwrite").objectStore("N64WASMSTATES");
             var rom = romStore.get(myClass.rom_name);
             rom.onsuccess = function (event) {
@@ -2144,11 +2133,7 @@ class MyClass {
             rom.onerror = function (event) {
                 toastr.error('error getting rom from store');
             }
-        }
-        request.onerror = function (ev) {
-            toastr.error('error loading from db')
-        }
-
+        }, () => toastr.error('error loading from db'));
     }
 
 

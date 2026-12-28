@@ -1413,13 +1413,12 @@ test('rejecting an unsupported replacement preserves the running game identity',
 });
 
 test('legacy save handlers tolerate IndexedDB being disabled', async t => {
-    const { app, w, events } = await setup(t);
+    const { app, w, data, messages } = await setup(t);
     w.indexedDB = undefined;
-    assert.doesNotThrow(() => app.findInDatabase());
-    assert.doesNotThrow(() => app.saveToDatabase(new w.Uint8Array([1])));
-    assert.deepEqual(events.slice(-2), [
-        ['log', 'indexedDB not available'], ['log', 'indexedDB not available']
-    ]);
+    app.findInDatabase();
+    app.saveToDatabase(new w.Uint8Array([1]));
+    assert.equal(data.noLocalSave, true);
+    assert.deepEqual(messages, [['error', 'Could not save state']]);
 });
 
 test('legacy saves use ROM-specific keys and SRAM writes wait for the core notification', async t => {
@@ -1438,11 +1437,12 @@ test('legacy saves use ROM-specific keys and SRAM writes wait for the core notif
     const toasts = [];
     app.showToast = text => toasts.push(text);
     app.saveStateLocal();
-    assert.equal(data.noLocalSave, false);
+    assert.equal(data.noLocalSave, true);
     files.set('/savestate.gz', new w.Uint8Array([0, 255]));
     const saved = nextCall(app, 'showToast');
     app.SaveStateEvent();
     await saved;
+    assert.equal(data.noLocalSave, false);
     assert.deepEqual([...await get('rom.v64')], [0, 255]);
     assert.deepEqual(messages.at(-1), ['info', 'State Saved']);
     assert.deepEqual(toasts, ['State Saved']);
@@ -1466,6 +1466,104 @@ test('legacy saves use ROM-specific keys and SRAM writes wait for the core notif
     await complete(connection.transaction('N64WASMSTATES', 'readwrite'));
     connection.close();
     assert.equal(data.noLocalSave, false);
+});
+
+for (const failure of ['missing', 'denied getter', 'denied open']) {
+    test(`IndexedDB ${failure}: local saves stay unavailable until storage recovers`, async t => {
+        let factory;
+        const { app, data, w, files, messages, events, id } = await setup(t, { prepare(w) {
+            factory = w.indexedDB;
+            const denied = () => { throw new w.DOMException('Access denied', 'SecurityError'); };
+            if (failure === 'missing') {
+                w.indexedDB = undefined;
+            } else if (failure === 'denied getter') {
+                Object.defineProperty(w, 'indexedDB', { configurable: true, get: denied });
+            } else {
+                w.indexedDB = { open: denied };
+            }
+        } });
+        assert.equal(id('romLibraryStatus').textContent, 'Storage unavailable');
+        await assert.rejects(app.openRomDatabase(), failure === 'missing' ?
+            /unavailable/ : { name: 'SecurityError' });
+
+        app.rom_name = 'failed.z64';
+        const previous = new w.Uint8Array([0, 255]);
+        files.set('/game.savememory', previous);
+        files.set('/savestate.gz', new w.Uint8Array([4, 5]));
+        const toasts = [];
+        app.showToast = text => toasts.push(text);
+        app.findInDatabase();
+        app.saveStateLocal();
+        app.SaveStateEvent();
+        app.loadStateLocal();
+        assert.equal(await app.SaveSram(), false);
+        await assert.rejects(app.LoadSram());
+        assert.equal(files.get('/game.savememory'), previous);
+        assert.equal(data.noLocalSave, true);
+        assert.deepEqual(messages, [['error', 'Could not save state'], ['error', 'error loading from db']]);
+        assert.deepEqual(toasts, []);
+        assert.ok(!events.some(([kind]) => kind === 'unserialize'));
+
+        Object.defineProperty(w, 'indexedDB', { configurable: true, value: factory });
+        const db = await app.openRomDatabase();
+        t.after(() => db.close());
+        await app.refreshRomLibrary();
+        assert.equal(id('romLibraryStatus').textContent, 'Ready for your ROMs');
+    });
+}
+
+test('a pending legacy save belongs to its original game and never enables loading for the next ROM', async t => {
+    const { app, data, w } = await setup(t);
+    const db = await app.openRomDatabase();
+    app.rom_name = 'first.z64';
+    const saved = Promise.withResolvers();
+    app.showToast = saved.resolve;
+    app.saveToDatabase(new w.Uint8Array([7, 8]));
+    app.rom_name = 'second.z64';
+    await saved.promise;
+    assert.equal(data.noLocalSave, true);
+    const get = key => complete(db.transaction('N64WASMSTATES').objectStore('N64WASMSTATES').get(key));
+    assert.deepEqual([...await get('first.z64')], [7, 8]);
+    assert.equal(await get('second.z64'), undefined);
+});
+
+test('a legacy save aborted after put succeeds never enables loading or reports success', async t => {
+    const { app, data, w, messages, files } = await setup(t);
+    const db = await app.openRomDatabase();
+    const open = w.indexedDB.open.bind(w.indexedDB);
+    w.indexedDB.open = (...args) => {
+        const request = open(...args);
+        request.addEventListener('success', () => {
+            const connection = request.result;
+            t.after(() => connection.close());
+            const transaction = connection.transaction.bind(connection);
+            connection.transaction = (...params) => {
+                const tx = transaction(...params);
+                const store = tx.objectStore('N64WASMSTATES');
+                const put = store.put.bind(store);
+                store.put = (...args) => {
+                    const write = put(...args);
+                    write.addEventListener('success', () => tx.abort());
+                    return write;
+                };
+                return tx;
+            };
+        });
+        return request;
+    };
+    app.rom_name = 'abort.z64';
+    const toasts = [];
+    app.showToast = text => toasts.push(text);
+    files.set('/savestate.gz', new w.Uint8Array([0, 255]));
+    const failed = nextCall(w.toastr, 'error');
+    app.saveStateLocal();
+    app.SaveStateEvent();
+    await failed;
+    assert.equal(data.noLocalSave, true);
+    assert.deepEqual(messages, [['error', 'Could not save state']]);
+    assert.deepEqual(toasts, []);
+    const store = db.transaction('N64WASMSTATES').objectStore('N64WASMSTATES');
+    assert.equal(await complete(store.get(app.rom_name)), undefined);
 });
 
 test('a synchronous cursor failure leaves legacy local saves unavailable', async t => {
@@ -1514,7 +1612,7 @@ test('database deletion invalidates the cached connection without reporting a ca
 });
 
 test('database open failures resolve SRAM writes as failed, reject reads and notify legacy state users', async t => {
-    const { app, w, files, messages } = await setup(t);
+    const { app, w, files, messages, data } = await setup(t);
     files.set('/game.savememory', new w.Uint8Array([1]));
     w.indexedDB = {
         open() {
@@ -1530,10 +1628,15 @@ test('database open failures resolve SRAM writes as failed, reject reads and not
     };
     assert.equal(await app.SaveSram(), false);
     await assert.rejects(app.LoadSram());
+    app.findInDatabase();
+    app.saveToDatabase([1]);
     app.loadStateLocal();
     app.clearDatabase();
     await Promise.resolve();
-    assert.deepEqual(messages.slice(-2), [['error', 'error loading from db'], ['error', 'Error deleting database']]);
+    assert.equal(data.noLocalSave, true);
+    assert.deepEqual(messages, [
+        ['error', 'Could not save state'], ['error', 'error loading from db'], ['error', 'Error deleting database']
+    ]);
 });
 
 test('Docker authentication filters save types, orders newest first, and forgets rejected credentials', async t => {
