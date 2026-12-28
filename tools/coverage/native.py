@@ -82,14 +82,78 @@ def collect(root: Path, out: Path, paths: list[str], variant: str):
                                stdout=report, check=True)
 
 
-def _line_points(segments, line_count):
+def _directive_lines(source):
+    # A directive is a logical line whose first token is '#' outside any
+    # comment or literal continuing from a previous line. Track just the
+    # lexical state at each line start; literals closed on the same line
+    # need no cross-line handling beyond an escaped splice.
+    lines = set()
+    state = None
+    for number, line in enumerate(source.splitlines(), 1):
+        if state is None and line.lstrip().startswith(b"#"):
+            lines.add(number)
+        index = 0
+        while index < len(line):
+            if state == b"comment":
+                end = line.find(b"*/", index)
+                if end < 0:
+                    break
+                state, index = None, end + 2
+            elif state == b"string":
+                if line[index:index + 1] == b"\\":
+                    index += 2
+                elif line[index:index + 1] == b'"':
+                    state, index = None, index + 1
+                else:
+                    index += 1
+            elif state == b"char":
+                if line[index:index + 1] == b"\\":
+                    index += 2
+                elif line[index:index + 1] == b"'":
+                    state, index = None, index + 1
+                else:
+                    index += 1
+            elif state is not None:  # C++ raw string terminator, e.g. b')x"'
+                end = line.find(state, index)
+                if end < 0:
+                    break
+                state, index = None, end + len(state)
+            elif line[index:index + 2] == b"//":
+                break
+            elif line[index:index + 2] == b"/*":
+                state, index = b"comment", index + 2
+            elif line[index:index + 1] == b'"':
+                state, index = b"string", index + 1
+            elif line[index:index + 1] == b"'" and not (
+                    index and line[index - 1:index].isdigit()
+                    and line[index + 1:index + 2].isdigit()):
+                state, index = b"char", index + 1
+            else:
+                raw = re.match(rb'(?:u8|u|U|L)?R"([^ \t()\\]{0,16})\(', line[index:])
+                if raw and not (index and (line[index - 1:index].isalnum()
+                                           or line[index - 1:index] == b"_")):
+                    state, index = b")" + raw[1] + b'"', index + raw.end()
+                else:
+                    index += 1
+        if state == b"char" or (state == b"string"
+                                and (len(line) - len(line.rstrip(b"\\"))) % 2 == 0):
+            state = None
+    return lines
+
+
+def _line_points(segments, line_count, excluded=frozenset()):
     # LLVM LineCoverageStats: a wrapped count survives across lines. Only
     # non-gap region entries can raise it; a leading skipped region wins.
+    # Callers exclude segment-less directive lines: a wrapped count from
+    # the neighbouring region boundary is their only evidence, and the
+    # preprocessor line itself executes nothing. Wrapped state still
+    # propagates through them to the following code lines.
+    points, skipped = [], []
     wrapped = -1
     index = 0
     for line in range(1, line_count + 1):
         count = wrapped
-        skipped = False
+        skipped_region = False
         last_column = 0
         while index < len(segments) and segments[index][0] == line:
             _, column, hits, active, entry, gap = segments[index]
@@ -97,16 +161,18 @@ def _line_points(segments, line_count):
             if column < 1 or column < last_column or type(hits) is not int or hits < 0:
                 raise ValueError(f"Invalid coverage segment on line {line}")
             if not last_column and entry and not active:
-                skipped = True
+                skipped_region = True
             if active and entry and not gap:
                 count = max(count, hits)
             wrapped = hits if active else -1
             last_column = column
             index += 1
-        if not skipped and count >= 0:
-            yield [line, 0, line, 0, "line", count]
+        if not skipped_region and count >= 0:
+            (skipped if line in excluded else points).append(
+                [line, 0, line, 0, "line", count])
     if index != len(segments):
         raise ValueError("Unordered or out-of-source coverage segments")
+    return points, skipped
 
 
 def _ast_sites(ast, source, path):
@@ -372,16 +438,24 @@ def _normalize_file(file, bodies, data, source):
     if bodies or any(macro_edges.values()) or mapped != Counter(map(tuple, file["branches"])):
         raise ValueError(f"Incomplete LLVM coverage map: {list(bodies)}")
 
-    lines = list(_line_points(file["segments"], len(source.splitlines())))
+    # Segment-less directive lines carry only a wrapped count from the
+    # neighbouring region boundary; segmented lines (including macro
+    # expansions spelled on a definition line) are never excluded here.
+    segment_lines = {segment[0] for segment in file["segments"]}
+    excluded = _directive_lines(source) - segment_lines
+    lines, directives = _line_points(
+        file["segments"], len(source.splitlines()), excluded)
     points = {"lines": lines, "functions": functions, "branches": branches}
     for metric, values in points.items():
         if metric == "lines" and expansions:
             # Keep the macro line in the report, including zero-hit macros.
             outside = {line: hits for line, hits in expansions.items()
                        if not any(start <= line <= end for start, _, end, *_ in functions)}
-            if {p[0]: p[-1] for p in lines if p[0] in outside} != outside:
+            if {p[0]: p[-1] for p in lines + directives if p[0] in outside} != outside:
                 raise ValueError("Inconsistent macro expansion counts")
             values = [p for p in values if p[0] not in outside]
+        else:
+            outside = {}
         summary = file["summary"][metric]
         if metric == "functions":
             # LLVM groups functions spelled at the same macro definition.
@@ -391,9 +465,16 @@ def _normalize_file(file, bodies, data, source):
             if len(sites) != summary["count"] or len(hit) != summary["covered"]:
                 raise ValueError("LLVM function sites do not reconcile")
             summary = file["summary"]["instantiations"]
-        if (len(values) != summary["count"]
+        count, covered = summary["count"], summary["covered"]
+        if metric == "lines":
+            # LLVM counts the excluded directive lines; subtract exactly
+            # those it counted, without double-counting a macro line.
+            kept = [p for p in directives if p[0] not in outside]
+            count -= len(kept)
+            covered -= sum(point[-1] > 0 for point in kept)
+        if (len(values) != count
                 or any(type(point[-1]) is not int or point[-1] < 0 for point in values)
-                or sum(point[-1] > 0 for point in values) != summary["covered"]):
+                or sum(point[-1] > 0 for point in values) != covered):
             raise ValueError(f"LLVM {metric} summary does not reconcile")
     if not lines:
         raise ValueError("Missing native line coverage")

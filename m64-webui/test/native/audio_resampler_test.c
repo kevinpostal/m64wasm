@@ -164,6 +164,15 @@ int main(void)
     assert(driver == &nearest_resampler && state && state == live);
     assert(retro_resampler_realloc(&state, &driver, driver->ident, RESAMPLER_QUALITY_LOWER, .5));
     assert(driver == &nearest_resampler && state && state == live && releases == 3);
+
+    /* An unpaired backend must not be dereferenced to release the old handle. */
+    const retro_resampler_t *saved = driver;
+    void *saved_state = state;
+    driver = NULL;
+    assert(retro_resampler_realloc(&state, &driver, "sinc", RESAMPLER_QUALITY_NORMAL, 1));
+    assert(driver == &sinc_resampler && state && state != saved_state && releases == 3);
+    saved->free(saved_state);
+    assert(!live && releases == 4);
     const char *defaults[] = {NULL, "", "nearest-extra", "SINC"};
     for (size_t i = 0; i < sizeof defaults / sizeof *defaults; i++) {
         assert(retro_resampler_realloc(&state, &driver, defaults[i], RESAMPLER_QUALITY_NORMAL, 1));
