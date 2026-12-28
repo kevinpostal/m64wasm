@@ -17,11 +17,15 @@ class AssemblyControls(unittest.TestCase):
             with self.subTest(variant=variant), tempfile.TemporaryDirectory() as work:
                 report = isa._assemble(audio, 'float_to_s16_neon.c', variant, Path(work))
                 code, _, _, _, entries = isa._decode(report)
-                thumb = variant == isa.THUMB
+                thumb = variant in isa.THUMB_TARGETS
                 report['runs'] = [_audio(entries[0], code, 8, thumb=thumb)]
                 self.assertEqual([p[-1] for p in isa._points(report)['branches']], [0, 1])
                 report['runs'].append(_audio(entries[0], code, 16, thumb=thumb))
                 self.assertEqual([p[-1] for p in isa._points(report)['branches']], [1, 2])
+                if variant == isa.THUMB_MACHO:
+                    broken = report['symbols'].replace('[Thumb] ', '', 1)
+                    with self.assertRaisesRegex(ValueError, 'Invalid Mach-O Thumb symbol'):
+                        isa._points(dict(report, symbols=broken))
                 original = report['listing']
                 # Damage each half of the wide first instruction, then the
                 # narrow return. A parser that skips either width must fail.
@@ -61,12 +65,14 @@ class AssemblyControls(unittest.TestCase):
             with self.subTest(variant=variant), tempfile.TemporaryDirectory() as work:
                 root = Path(work)
                 paths = ['short.S', 'untouched.S']
+                thumb = variant == isa.THUMB_MACHO
+                tag = b'.thumb_func unused\n' if thumb else b''
                 (root / paths[0]).write_bytes((audio / 'float_to_s16_neon.S').read_bytes() +
-                                             b'\n.globl unused\nunused:\n    bx lr\n')
+                                             b'\n.globl unused\n' + tag + b'unused:\n    bx lr\n')
                 (root / paths[1]).write_bytes((audio / 's16_to_float_neon.S').read_bytes())
                 short, untouched = [isa._assemble(root, path, variant, root) for path in paths]
                 code, _, _, _, entries = isa._decode(short)
-                short['runs'] = [_audio(entries[0], code, 8)]
+                short['runs'] = [_audio(entries[0], code, 8, thumb=thumb)]
                 untouched['runs'] = []
                 (root / 'isa.json').write_text(json.dumps([short, untouched]))
                 measured, idle = isa.normalize(root, root, paths, variant).values()

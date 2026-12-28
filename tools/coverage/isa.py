@@ -12,8 +12,11 @@ import tempfile
 
 
 THUMB = 'armv7-thumb-neon-elf'
+THUMB_MACHO = 'armv7-thumb-neon-macho'
+THUMB_TARGETS = (THUMB, THUMB_MACHO)
 ARM = {'armv7-neon-elf': ('armv7-linux-gnueabihf', 'elf32-littlearm'),
        'armv7-neon-macho': ('armv7-apple-ios9', 'mach-o arm'),
+       THUMB_MACHO: ('armv7-apple-ios9', 'mach-o arm'),
        THUMB: ('armv7-linux-gnueabihf', 'elf32-littlearm')}
 WINDOWS = {'win64-nasm': 'dyna_start_nasm_x64.S', 'win64-masm': 'dyna_start.S'}
 
@@ -52,8 +55,17 @@ def _arm_rows(dump):
     return re.findall(r'^[ \t]*([0-9a-f]+):[ \t]+(.+)$', dump, re.M)
 
 
-def _symbol_rows(symbols, thumb):
-    if not thumb:
+def _symbol_rows(symbols, variant):
+    if variant == THUMB_MACHO:
+        # Mach-O carries N_ARM_THUMB_DEF in n_desc, not in the address.
+        rows = []
+        for row in symbols.splitlines():
+            match = re.fullmatch(r'([0-9a-f]+) \(__TEXT,__text\) external \[Thumb\] (\w+)', row)
+            if not match:
+                raise ValueError(f'Invalid Mach-O Thumb symbol: {row}')
+            rows.append((match[2], 'T', match[1], '0'))
+        return rows
+    if variant != THUMB:
         return [row.split() for row in symbols.splitlines()]
     # llvm-nm strips the Thumb bit from STT_FUNC values. Require a single
     # Thumb code region, and validate the actual ELF interworking addresses
@@ -86,9 +98,13 @@ def _assemble(root, path, variant, directory):
     listing = ''
     flags = []
     original = None
-    thumb = variant == THUMB
-    symbol_tool = ([_llvm('llvm-readelf'), '--symbols', '--wide'] if thumb
-                   else [_llvm('llvm-nm'), '-P', '--defined-only'])
+    thumb = variant in THUMB_TARGETS
+    if variant == THUMB:
+        symbol_tool = [_llvm('llvm-readelf'), '--symbols', '--wide']
+    elif variant == THUMB_MACHO:
+        symbol_tool = [_llvm('llvm-nm'), '-m', '--defined-only']
+    else:
+        symbol_tool = [_llvm('llvm-nm'), '-P', '--defined-only']
     if variant in ARM:
         target = ARM[variant][0]
         compiler = [_llvm('clang'), '--target=' + target, '-mthumb' if thumb else '-marm', '-mfpu=neon']
@@ -121,7 +137,7 @@ def _assemble(root, path, variant, directory):
         raise ValueError(f'Unsupported ISA variant {variant}')
     dump = subprocess.check_output([_llvm('llvm-objdump'), '-hlrdz', *flags, obj], text=True)
     symbols = subprocess.check_output([*symbol_tool, obj], text=True)
-    if original is not None and _symbol_rows(original, thumb) != _symbol_rows(symbols, thumb):
+    if original is not None and _symbol_rows(original, variant) != _symbol_rows(symbols, variant):
         raise ValueError(f'Changed inline assembly symbols in {path}')
     return {'path': path, 'variant': variant, 'sha256': sha256(source.read_bytes()).hexdigest(),
             'listing': listing, 'dump': dump, 'symbols': symbols}
@@ -211,7 +227,7 @@ def _decode(report):
             raise ValueError(f'Mismatched source address: {row}')
         lines[addr] = int(line)
         if arm:
-            raw, conditional = _arm_instruction(fields, variant == THUMB, row)
+            raw, conditional = _arm_instruction(fields, variant in THUMB_TARGETS, row)
             code.extend(raw)
         else:
             while fields and re.fullmatch('[0-9a-f]{2}', fields[0]):
@@ -231,7 +247,7 @@ def _decode(report):
             raise ValueError(f'Unobservable branch in {name}')
 
     entries = {}
-    symbols = _symbol_rows(report['symbols'], variant == THUMB)
+    symbols = _symbol_rows(report['symbols'], variant)
     for row in symbols:
         symbol, kind, offset, _ = row
         if not arm and kind == 't' and symbol in ('_A1', '_A2'):
