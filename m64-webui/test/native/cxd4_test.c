@@ -109,10 +109,11 @@ static void absolute_value(void)
     COP2_C2[0x13](sign, value); /* VABS takes the sign selector from VS. */
     check_result(expected, expected, 0x5ab4);
 
-    value[0] = -32768;
+    value[0] = value[1] = value[2] = -32768;
+    const i16 saturated[N] = {32767, 0, -32768, -32767, 7, 32767, 0, 0};
+    const i16 wrapped[N] = {-32768, 0, -32768, -32767, 7, 32767, 0, 0};
     COP2_C2[0x13](sign, value);
-    assert(V_result[0] == 32767);
-    check_state(0x5ab4);
+    check_result(saturated, wrapped, 0x5ab4);
 }
 
 static void logical_operations(void)
