@@ -11,7 +11,7 @@ use axum::{
     body::{Body, to_bytes},
     extract::{
         ConnectInfo, Path, State,
-        ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
+        ws::{Message as WsMessage, WebSocketUpgrade},
     },
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
@@ -554,7 +554,10 @@ impl Delivery {
 
 impl RelayState {
     fn expire(&mut self, config: &Config) {
-        let now = Instant::now();
+        self.expire_at(config, Instant::now());
+    }
+
+    fn expire_at(&mut self, config: &Config, now: Instant) {
         self.rooms.retain(|_, room| {
             room.empty_since
                 .is_none_or(|empty_since| now.duration_since(empty_since) <= config.empty_room_ttl)
@@ -1877,7 +1880,13 @@ fn parse_forwarded_address(value: &str) -> Option<IpAddr> {
         .and_then(|(ip, _)| ip.parse().ok())
 }
 
-async fn handle_socket(socket: WebSocket, app: AppState, ip: IpAddr) {
+async fn handle_socket<S, E>(socket: S, app: AppState, ip: IpAddr)
+where
+    S: futures_util::Stream<Item = Result<WsMessage, E>>
+        + futures_util::Sink<WsMessage>
+        + Send
+        + 'static,
+{
     let (mut websocket_sender, mut websocket_receiver) = socket.split();
     let (sender, mut receiver) = mpsc::channel(app.config().client_queue_capacity);
     let connection_id = match app.register(ip, sender) {
@@ -1965,7 +1974,7 @@ async fn handle_webtransport_session(
     app: AppState,
 ) -> Result<(), String> {
     let request = incoming.await.map_err(|error| error.to_string())?;
-    if request.path() != app.config().path && request.path() != "/" {
+    if !accepts_session_path(app.config(), request.path()) {
         request.not_found().await;
         return Ok(());
     }
@@ -1983,23 +1992,13 @@ async fn handle_webtransport_session(
             return Ok(());
         }
     };
-    let (mut webtransport_sender, mut webtransport_receiver) = match connection.accept_bi().await {
-        Ok(stream) => stream,
-        Err(error) => {
-            app.disconnect(connection_id);
-            return Err(error.to_string());
-        }
-    };
-    let mut preface = [0_u8; WEBTRANSPORT_PREFACE.len()];
-    if let Err(error) = webtransport_receiver.read_exact(&mut preface).await {
-        app.disconnect(connection_id);
-        return Err(error.to_string());
-    }
-    if &preface != WEBTRANSPORT_PREFACE {
-        app.disconnect(connection_id);
-        connection.close(VarInt::from_u32(1), b"unsupported framing");
-        return Err("client sent an unsupported WebTransport framing preface".into());
-    }
+    let (mut webtransport_sender, mut webtransport_receiver) = accept_frames(
+        &app,
+        connection_id,
+        connection.accept_bi(),
+        || connection.close(VarInt::from_u32(1), b"unsupported framing"),
+    )
+    .await?;
     info!(connection_id, %ip, transport = "webtransport", "client connected");
 
     let datagram_connection = connection.clone();
@@ -2014,42 +2013,48 @@ async fn handle_webtransport_session(
     let writer_app = app.clone();
     let writer_connection = connection.clone();
     let writer = tokio::spawn(async move {
-        while let Some(message) = receiver.recv().await {
-            if matches!(message, Outbound::Pong(_)) {
-                continue;
-            }
-            if write_webtransport_frame(&mut webtransport_sender, &message)
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
+        send_frames(&mut webtransport_sender, &mut receiver).await;
         let _ = webtransport_sender.finish().await;
         writer_app.disconnect(connection_id);
         writer_connection.close(VarInt::from_u32(0), b"");
     });
 
-    loop {
-        match read_webtransport_frame(
-            &mut webtransport_receiver,
-            app.config().max_websocket_message_bytes,
-        )
-        .await
-        {
-            Ok(Some(message)) => app.process(connection_id, message),
-            Ok(None) => break,
-            Err(error) => {
-                warn!(connection_id, %error, "invalid WebTransport frame");
-                break;
-            }
-        }
+    if let Err(error) = receive_frames(&app, connection_id, &mut webtransport_receiver).await {
+        warn!(connection_id, %error, "invalid WebTransport frame");
     }
     app.disconnect(connection_id);
     connection.close(VarInt::from_u32(0), b"");
     let _ = writer.await;
     let _ = datagram_echo.await;
     info!(connection_id, %ip, transport = "webtransport", "client disconnected");
+    Ok(())
+}
+
+fn accepts_session_path(config: &Config, path: &str) -> bool {
+    path == config.path || path == "/"
+}
+
+async fn send_frames(stream: &mut impl FrameWriter, receiver: &mut mpsc::Receiver<Outbound>) {
+    while let Some(message) = receiver.recv().await {
+        if matches!(message, Outbound::Pong(_)) {
+            continue;
+        }
+        if write_webtransport_frame(stream, &message).await.is_err() {
+            break;
+        }
+    }
+}
+
+async fn receive_frames(
+    app: &AppState,
+    connection_id: ConnectionId,
+    stream: &mut impl FrameReader,
+) -> Result<(), String> {
+    while let Some(message) =
+        read_webtransport_frame(stream, app.config().max_websocket_message_bytes).await?
+    {
+        app.process(connection_id, message);
+    }
     Ok(())
 }
 
@@ -2068,8 +2073,60 @@ fn valid_latency_probe_datagram(payload: &[u8]) -> bool {
         && message.get("sent_at").is_some_and(Value::is_number)
 }
 
+// Keep QUIC's distinction between clean EOF and a truncated frame.
+trait FrameReader {
+    async fn read_type(&mut self, byte: &mut [u8]) -> Result<Option<usize>, String>;
+    async fn fill(&mut self, bytes: &mut [u8]) -> Result<(), String>;
+}
+
+impl FrameReader for wtransport::stream::RecvStream {
+    async fn read_type(&mut self, byte: &mut [u8]) -> Result<Option<usize>, String> {
+        self.read(byte).await.map_err(|e| e.to_string())
+    }
+
+    async fn fill(&mut self, bytes: &mut [u8]) -> Result<(), String> {
+        self.read_exact(bytes).await.map_err(|e| e.to_string())
+    }
+}
+
+trait FrameWriter {
+    async fn send_bytes(&mut self, bytes: &[u8]) -> Result<(), String>;
+}
+
+impl FrameWriter for wtransport::stream::SendStream {
+    async fn send_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.write_all(bytes).await.map_err(|e| e.to_string())
+    }
+}
+
+async fn accept_frames<S, R: FrameReader, E: ToString>(
+    app: &AppState,
+    connection_id: ConnectionId,
+    accept: impl Future<Output = Result<(S, R), E>>,
+    reject: impl FnOnce(),
+) -> Result<(S, R), String> {
+    let (sender, mut receiver) = match accept.await {
+        Ok(stream) => stream,
+        Err(error) => {
+            app.disconnect(connection_id);
+            return Err(error.to_string());
+        }
+    };
+    let mut preface = [0_u8; WEBTRANSPORT_PREFACE.len()];
+    if let Err(error) = receiver.fill(&mut preface).await {
+        app.disconnect(connection_id);
+        return Err(error);
+    }
+    if &preface != WEBTRANSPORT_PREFACE {
+        app.disconnect(connection_id);
+        reject();
+        return Err("client sent an unsupported WebTransport framing preface".into());
+    }
+    Ok((sender, receiver))
+}
+
 async fn write_webtransport_frame(
-    stream: &mut wtransport::stream::SendStream,
+    stream: &mut impl FrameWriter,
     message: &Outbound,
 ) -> Result<(), String> {
     let (kind, payload): (u8, &[u8]) = match message {
@@ -2082,31 +2139,22 @@ async fn write_webtransport_frame(
     let mut header = [0_u8; 5];
     header[0] = kind;
     header[1..].copy_from_slice(&length.to_be_bytes());
-    stream
-        .write_all(&header)
-        .await
-        .map_err(|error| error.to_string())?;
-    stream
-        .write_all(payload)
-        .await
-        .map_err(|error| error.to_string())
+    stream.send_bytes(&header).await?;
+    stream.send_bytes(payload).await
 }
 
 async fn read_webtransport_frame(
-    stream: &mut wtransport::stream::RecvStream,
+    stream: &mut impl FrameReader,
     max_message_bytes: usize,
 ) -> Result<Option<Incoming>, String> {
     let mut header = [0_u8; 5];
-    match stream.read(&mut header[..1]).await {
+    match stream.read_type(&mut header[..1]).await {
         Ok(Some(1)) => {}
         Ok(Some(_)) => return Err("failed to read WebTransport frame type".into()),
         Ok(None) => return Ok(None),
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(error),
     }
-    stream
-        .read_exact(&mut header[1..])
-        .await
-        .map_err(|error| error.to_string())?;
+    stream.fill(&mut header[1..]).await?;
     let length = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
     if length > max_message_bytes {
         return Err(format!(
@@ -2114,10 +2162,7 @@ async fn read_webtransport_frame(
         ));
     }
     let mut payload = vec![0_u8; length];
-    stream
-        .read_exact(&mut payload)
-        .await
-        .map_err(|error| error.to_string())?;
+    stream.fill(&mut payload).await?;
     match header[0] {
         WEBTRANSPORT_TEXT_FRAME => String::from_utf8(payload)
             .map(Incoming::Text)
@@ -2330,29 +2375,13 @@ async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::new(&cli.log_filter))
         .init();
-    let config = Config::from_cli(&cli).unwrap_or_else(|error| {
-        eprintln!("netplayd: {error}");
-        std::process::exit(2);
-    });
-    let webtransport_identity = if let Some((cert, key)) = &config.webtransport_identity {
-        Some(
-            Identity::load_pemfiles(cert, key)
-                .await
-                .unwrap_or_else(|error| {
-                    eprintln!("failed to load WebTransport TLS identity: {error}");
-                    std::process::exit(2);
-                }),
-        )
-    } else {
-        None
-    };
-    let app = AppState::new(config.clone());
-    let listener = tokio::net::TcpListener::bind(config.listen)
+    let (app, webtransport_identity, listener) = prepare(&cli, tokio::net::TcpListener::bind)
         .await
-        .unwrap_or_else(|error| {
-            eprintln!("failed to listen on {}: {error}", config.listen);
-            std::process::exit(1);
+        .unwrap_or_else(|(status, error)| {
+            eprintln!("{error}");
+            std::process::exit(status);
         });
+    let config = app.config();
     info!(
         address = %config.listen,
         path = %config.path,
@@ -2361,14 +2390,65 @@ async fn main() {
         webtransport = webtransport_identity.is_some(),
         "Rust HTTP/WebSocket netplay relay listening"
     );
+    let webtransport = webtransport_identity.map(|identity| {
+        let app = app.clone();
+        move |shutdown| run_webtransport(app, identity, shutdown)
+    });
+    let http = move |mut shutdown: tokio::sync::watch::Receiver<bool>| {
+        std::future::IntoFuture::into_future(
+            axum::serve(
+                listener,
+                build_router(app).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = shutdown.changed().await;
+            }),
+        )
+    };
+    if let Err(error) = supervise(http, webtransport, shutdown_signal()).await {
+        eprintln!("WebTransport listener failed: {error}");
+        std::process::exit(1);
+    }
+}
+
+async fn prepare<L, F: Future<Output = std::io::Result<L>>>(
+    cli: &Cli,
+    bind: impl FnOnce(SocketAddr) -> F,
+) -> Result<(AppState, Option<Identity>, L), (i32, String)> {
+    let config = Config::from_cli(cli).map_err(|error| (2, format!("netplayd: {error}")))?;
+    let identity = if let Some((cert, key)) = &config.webtransport_identity {
+        Some(
+            Identity::load_pemfiles(cert, key)
+                .await
+                .map_err(|error| (2, format!("failed to load WebTransport TLS identity: {error}")))?,
+        )
+    } else {
+        None
+    };
+    let listen = config.listen;
+    let app = AppState::new(config);
+    let listener = bind(listen)
+        .await
+        .map_err(|error| (1, format!("failed to listen on {listen}: {error}")))?;
+    Ok((app, identity, listener))
+}
+
+async fn supervise<H, W>(
+    http: impl FnOnce(tokio::sync::watch::Receiver<bool>) -> H,
+    webtransport: Option<impl FnOnce(tokio::sync::watch::Receiver<bool>) -> W>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), String>
+where
+    H: Future<Output = std::io::Result<()>>,
+    W: Future<Output = Result<(), String>> + Send + 'static,
+{
     let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
     let (webtransport_error_sender, mut webtransport_error_receiver) = mpsc::channel(1);
-    let webtransport_task = webtransport_identity.map(|identity| {
-        let task_app = app.clone();
-        let task_shutdown = shutdown_receiver.clone();
+    let webtransport_task = webtransport.map(|serve| {
+        let server = serve(shutdown_receiver.clone());
         let error_sender = webtransport_error_sender.clone();
         tokio::spawn(async move {
-            let result = run_webtransport(task_app, identity, task_shutdown).await;
+            let result = server.await;
             if let Err(error) = &result {
                 let _ = error_sender.send(error.clone()).await;
             }
@@ -2377,16 +2457,7 @@ async fn main() {
     });
     drop(webtransport_error_sender);
     let webtransport_enabled = webtransport_task.is_some();
-    let http_server = std::future::IntoFuture::into_future(
-        axum::serve(
-            listener,
-            build_router(app).into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            let mut shutdown = shutdown_receiver;
-            let _ = shutdown.changed().await;
-        }),
-    );
+    let http_server = http(shutdown_receiver);
     tokio::pin!(http_server);
     let webtransport_failure = async move {
         if webtransport_enabled {
@@ -2405,7 +2476,7 @@ async fn main() {
             result.unwrap();
             (true, None)
         },
-        _ = shutdown_signal() => (false, None),
+        _ = shutdown => (false, None),
         error = &mut webtransport_failure => (false, Some(error)),
     };
     let _ = shutdown_sender.send(true);
@@ -2421,9 +2492,9 @@ async fn main() {
     if !http_completed {
         http_server.await.unwrap();
     }
-    if let Some(error) = listener_error.or(task_error) {
-        eprintln!("WebTransport listener failed: {error}");
-        std::process::exit(1);
+    match listener_error.or(task_error) {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
 }
 
@@ -2447,652 +2518,4 @@ async fn shutdown_signal() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use clap::CommandFactory;
-    use futures_util::{SinkExt, StreamExt};
-    use tokio::task::JoinHandle;
-    use tokio_tungstenite::{
-        MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message as TestMessage,
-    };
-
-    type TestSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
-
-    fn test_config(rom_cache_enabled: bool) -> Config {
-        Config {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            webtransport_listen: "127.0.0.1:0".parse().unwrap(),
-            webtransport_identity: None,
-            path: "/netplay".into(),
-            rom_cache_enabled,
-            max_rom_bytes: 1024,
-            max_rom_cache_bytes: 2048,
-            rom_cache_ttl: Duration::from_secs(60),
-            empty_room_ttl: Duration::from_secs(60),
-            max_connections: 32,
-            max_connections_per_ip: 32,
-            trust_proxy: false,
-            max_rooms: 16,
-            client_queue_capacity: 32,
-            max_websocket_message_bytes: 32 * 1024 * 1024,
-            max_concurrent_rom_uploads: 2,
-        }
-    }
-
-    async fn spawn_server(rom_cache_enabled: bool) -> (SocketAddr, JoinHandle<()>) {
-        spawn_server_with_config(test_config(rom_cache_enabled)).await
-    }
-
-    async fn spawn_server_with_config(config: Config) -> (SocketAddr, JoinHandle<()>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let app = AppState::new(config);
-        let server = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                build_router(app).into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-            .unwrap();
-        });
-        (address, server)
-    }
-
-    fn create_message(overrides: Value) -> Value {
-        let mut message = json!({
-            "type": "room_join",
-            "create": true,
-            "protocol": PROTOCOL_VERSION,
-            "match_key": "same-game-and-settings",
-            "game_name": "Mario Kart 64",
-            "rom_hash": "a".repeat(64),
-            "max_players": 2,
-            "input_delay": 6
-        });
-        for (key, value) in overrides.as_object().unwrap() {
-            message[key] = value.clone();
-        }
-        message
-    }
-
-    async fn send_json(socket: &mut TestSocket, value: Value) {
-        socket
-            .send(TestMessage::Text(value.to_string().into()))
-            .await
-            .unwrap();
-    }
-
-    async fn next_json(socket: &mut TestSocket) -> Value {
-        loop {
-            match socket.next().await.unwrap().unwrap() {
-                TestMessage::Text(text) => return serde_json::from_str(&text).unwrap(),
-                TestMessage::Ping(bytes) => socket.send(TestMessage::Pong(bytes)).await.unwrap(),
-                other => panic!("expected JSON text message, got {other:?}"),
-            }
-        }
-    }
-
-    async fn next_type(socket: &mut TestSocket, expected: &str) -> Value {
-        loop {
-            let message = next_json(socket).await;
-            if message["type"] == expected {
-                return message;
-            }
-        }
-    }
-
-    #[test]
-    fn validates_rom_hashes() {
-        assert!(valid_rom_hash(Some(&Value::String("a".repeat(64)))));
-        assert!(!valid_rom_hash(Some(&Value::String("A".repeat(64)))));
-        assert!(!valid_rom_hash(Some(&Value::String("a".repeat(63)))));
-    }
-
-    #[test]
-    fn compatibility_errors_identify_fields() {
-        let room = json!({
-            "protocol": 4,
-            "rom_hash": "a",
-            "config": { "input_delay": 4 }
-        })
-        .to_string();
-        let joining = json!({
-            "protocol": 4,
-            "rom_hash": "b",
-            "config": { "input_delay": 6 }
-        })
-        .to_string();
-        let error = match_key_error(&room, &joining);
-        assert!(error.contains("ROM SHA-256"));
-        assert!(error.contains("input delay"));
-    }
-
-    #[test]
-    fn cli_help_names_the_daemon_and_operational_flags() {
-        Cli::command().debug_assert();
-        let help = Cli::command().render_long_help().to_string();
-        assert!(help.contains("Usage: netplayd"));
-        assert!(help.contains("--max-connections"));
-        assert!(help.contains("--rom-cache"));
-    }
-
-    #[test]
-    fn cli_flags_override_defaults() {
-        let cli = Cli::try_parse_from([
-            "netplayd",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "6500",
-            "--path",
-            "relay/",
-            "--rom-cache",
-            "--max-connections",
-            "123",
-        ])
-        .unwrap();
-        let config = Config::from_cli(&cli).unwrap();
-        assert_eq!(config.listen, "127.0.0.1:6500".parse().unwrap());
-        assert_eq!(
-            config.webtransport_listen,
-            "127.0.0.1:6500".parse().unwrap()
-        );
-        assert_eq!(config.path, "/relay");
-        assert!(config.rom_cache_enabled);
-        assert_eq!(config.max_connections, 123);
-    }
-
-    #[test]
-    fn webtransport_tls_flags_must_be_paired() {
-        let cli =
-            Cli::try_parse_from(["netplayd", "--webtransport-cert", "certificate.pem"]).unwrap();
-        assert!(Config::from_cli(&cli).is_err());
-    }
-
-    #[tokio::test]
-    async fn webtransport_framing_round_trips_text_and_binary() {
-        let identity = Identity::self_signed(["localhost"]).unwrap();
-        let certificate_hash = identity.certificate_chain().as_slice()[0].hash();
-        let server_config = WebTransportServerConfig::builder()
-            .with_bind_address("127.0.0.1:0".parse().unwrap())
-            .with_identity(identity)
-            .build();
-        let endpoint = Endpoint::server(server_config).unwrap();
-        let address = endpoint.local_addr().unwrap();
-        let client_config = wtransport::ClientConfig::builder()
-            .with_bind_default()
-            .with_server_certificate_hashes([certificate_hash])
-            .build();
-        let client = Endpoint::client(client_config).unwrap();
-        let server_task = tokio::spawn(async move {
-            let request = endpoint.accept().await.await.unwrap();
-            let connection = request.accept().await.unwrap();
-            let (mut sender, mut receiver) = connection.accept_bi().await.unwrap();
-            let mut preface = [0_u8; WEBTRANSPORT_PREFACE.len()];
-            receiver.read_exact(&mut preface).await.unwrap();
-            assert_eq!(&preface, WEBTRANSPORT_PREFACE);
-            let text = read_webtransport_frame(&mut receiver, 1024)
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(matches!(text, Incoming::Text(value) if value == "hello"));
-            write_webtransport_frame(
-                &mut sender,
-                &Outbound::Binary(Bytes::from_static(&[1, 2, 3])),
-            )
-            .await
-            .unwrap();
-            sender.finish().await.unwrap();
-        });
-        let connection = client
-            .connect(format!("https://{address}/netplay"))
-            .await
-            .unwrap();
-        let (mut sender, mut receiver) = connection.open_bi().await.unwrap().await.unwrap();
-        sender.write_all(WEBTRANSPORT_PREFACE).await.unwrap();
-        write_webtransport_frame(&mut sender, &Outbound::Text("hello".into()))
-            .await
-            .unwrap();
-        let message = read_webtransport_frame(&mut receiver, 1024)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            matches!(message, Incoming::Binary(value) if value == Bytes::from_static(&[1, 2, 3]))
-        );
-        server_task.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn webtransport_protocol_reaches_the_room_relay() {
-        let identity = Identity::self_signed(["localhost"]).unwrap();
-        let certificate_hash = identity.certificate_chain().as_slice()[0].hash();
-        let server_config = WebTransportServerConfig::builder()
-            .with_bind_address("127.0.0.1:0".parse().unwrap())
-            .with_identity(identity)
-            .build();
-        let endpoint = Endpoint::server(server_config).unwrap();
-        let address = endpoint.local_addr().unwrap();
-        let app = AppState::new(test_config(false));
-        let server_task = tokio::spawn(async move {
-            let incoming = endpoint.accept().await;
-            handle_webtransport_session(incoming, app).await.unwrap();
-        });
-        let client_config = wtransport::ClientConfig::builder()
-            .with_bind_default()
-            .with_server_certificate_hashes([certificate_hash])
-            .build();
-        let client = Endpoint::client(client_config).unwrap();
-        let connection = client
-            .connect(format!("https://{address}/netplay"))
-            .await
-            .unwrap();
-        let (mut sender, mut receiver) = connection.open_bi().await.unwrap().await.unwrap();
-        sender.write_all(WEBTRANSPORT_PREFACE).await.unwrap();
-        write_webtransport_frame(
-            &mut sender,
-            &Outbound::Text(
-                json!({
-                    "type": "room_list_request",
-                    "protocol": PROTOCOL_VERSION
-                })
-                .to_string(),
-            ),
-        )
-        .await
-        .unwrap();
-
-        let response = read_webtransport_frame(&mut receiver, 1024)
-            .await
-            .unwrap()
-            .unwrap();
-        let Incoming::Text(response) = response else {
-            panic!("expected a text room-list response");
-        };
-        let response: Value = serde_json::from_str(&response).unwrap();
-        assert_eq!(response["type"], "room_list");
-        assert_eq!(response["rooms"], json!([]));
-        let probe = json!({
-            "type": "latency_ping",
-            "id": 7,
-            "sent_at": 12.5
-        })
-        .to_string();
-        connection.send_datagram(probe.as_bytes()).unwrap();
-        let echoed = tokio::time::timeout(Duration::from_secs(1), connection.receive_datagram())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&*echoed, probe.as_bytes());
-        connection.close(VarInt::from_u32(0), b"test complete");
-        server_task.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn websocket_protocol_creates_starts_and_relays() {
-        let (address, server) = spawn_server(false).await;
-        let url = format!("ws://{address}/netplay");
-        let (mut host, _) = connect_async(&url).await.unwrap();
-        let (mut guest, _) = connect_async(&url).await.unwrap();
-
-        send_json(
-            &mut host,
-            create_message(json!({
-                "room_name": "Private Room",
-                "player_name": "Alice",
-                "hidden": true,
-                "max_players": 3,
-                "wait_for_full": true
-            })),
-        )
-        .await;
-        let host_join = next_json(&mut host).await;
-        assert_eq!(host_join["role"], "host");
-        assert_eq!(host_join["player"], 1);
-        assert_eq!(host_join["room_name"], "Private Room");
-        assert_eq!(host_join["player_list"][0]["name"], "Alice");
-        assert_eq!(host_join["hidden"], true);
-        next_type(&mut host, "room_update").await;
-
-        send_json(
-            &mut guest,
-            json!({ "type": "room_list_request", "protocol": PROTOCOL_VERSION }),
-        )
-        .await;
-        assert_eq!(next_type(&mut guest, "room_list").await["rooms"], json!([]));
-        send_json(
-            &mut guest,
-            json!({ "type": "room_info_request", "protocol": PROTOCOL_VERSION, "room": 1 }),
-        )
-        .await;
-        let room_info = next_type(&mut guest, "room_info").await;
-        assert_eq!(room_info["room_name"], "Private Room");
-        assert_eq!(room_info["match_key"], "same-game-and-settings");
-
-        send_json(
-            &mut guest,
-            create_message(json!({
-                "create": false,
-                "room": 1,
-                "player_name": "Bob",
-                "max_players": null
-            })),
-        )
-        .await;
-        let guest_join = next_json(&mut guest).await;
-        assert_eq!(guest_join["role"], "client");
-        assert_eq!(guest_join["player"], 2);
-        let roster = next_type(&mut host, "room_update").await;
-        next_type(&mut guest, "room_update").await;
-        assert_eq!(roster["player_list"][1]["name"], "Bob");
-
-        send_json(
-            &mut guest,
-            json!({ "type": "player_settings", "player_name": "Bob Two" }),
-        )
-        .await;
-        let renamed = next_type(&mut host, "room_update").await;
-        next_type(&mut guest, "room_update").await;
-        assert_eq!(renamed["player_list"][1]["name"], "Bob Two");
-
-        send_json(
-            &mut host,
-            json!({
-                "type": "room_settings",
-                "room_name": "Private Room",
-                "hidden": true,
-                "max_players": 2
-            }),
-        )
-        .await;
-        assert_eq!(next_type(&mut host, "room_update").await["max_players"], 2);
-        next_type(&mut guest, "room_update").await;
-        assert_eq!(
-            next_type(&mut host, "room_started").await["status"],
-            "running"
-        );
-        next_type(&mut guest, "room_started").await;
-
-        let input = json!({
-            "type": "input",
-            "frame": 6,
-            "player": 2,
-            "buttons": 32768,
-            "stick_x": 12,
-            "stick_y": -30
-        });
-        send_json(&mut guest, input.clone()).await;
-        assert_eq!(next_json(&mut host).await, input);
-
-        let state = Bytes::from_static(&[0x4e, 0x36, 0x34, 0x53, 4, 2, 3, 4]);
-        host.send(TestMessage::Binary(state.clone())).await.unwrap();
-        assert_eq!(
-            guest.next().await.unwrap().unwrap(),
-            TestMessage::Binary(state)
-        );
-
-        guest.close(None).await.unwrap();
-        assert_eq!(
-            next_type(&mut host, "pause").await["reason"],
-            "player_disconnected"
-        );
-        let update = next_type(&mut host, "room_update").await;
-        assert_eq!(update["status"], "lobby");
-        assert_eq!(update["player_slots"], json!([1]));
-        send_json(
-            &mut host,
-            json!({
-                "type": "input", "frame": 7, "player": 1,
-                "buttons": 0, "stick_x": 0, "stick_y": 0
-            }),
-        )
-        .await;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), host.next())
-                .await
-                .is_err()
-        );
-
-        let (mut replacement, _) = connect_async(&url).await.unwrap();
-        send_json(
-            &mut replacement,
-            create_message(json!({ "create": false, "room": 1 })),
-        )
-        .await;
-        assert_eq!(next_type(&mut replacement, "room_join").await["player"], 2);
-        next_type(&mut host, "room_started").await;
-        next_type(&mut replacement, "room_started").await;
-
-        send_json(
-            &mut host,
-            json!({
-                "type": "room_rom_change",
-                "game_name": "Replacement Game",
-                "file_name": "replacement.z64",
-                "rom_hash": "b".repeat(64),
-                "match_key": "replacement-game-and-settings"
-            }),
-        )
-        .await;
-        assert_eq!(
-            next_type(&mut host, "rom_change").await["game_name"],
-            "Replacement Game"
-        );
-        next_type(&mut replacement, "rom_change").await;
-        send_json(
-            &mut replacement,
-            json!({ "type": "rom_ready", "rom_hash": "b".repeat(64) }),
-        )
-        .await;
-        assert_eq!(next_type(&mut host, "rom_ready").await["player"], 2);
-        send_json(
-            &mut host,
-            json!({ "type": "room_restart", "room": 1, "rom_hash": "b".repeat(64) }),
-        )
-        .await;
-        assert_eq!(
-            next_type(&mut replacement, "room_restart").await["player"],
-            1
-        );
-
-        host.close(None).await.unwrap();
-        next_type(&mut replacement, "pause").await;
-        let promoted = next_type(&mut replacement, "room_join").await;
-        assert_eq!(promoted["role"], "host");
-        assert_eq!(promoted["player"], 1);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn host_can_swap_player_one_and_transfer_authority() {
-        let (address, server) = spawn_server(false).await;
-        let url = format!("ws://{address}/netplay");
-        let (mut host, _) = connect_async(&url).await.unwrap();
-        let (mut guest, _) = connect_async(&url).await.unwrap();
-
-        send_json(
-            &mut host,
-            create_message(json!({
-                "player_name": "Original Host",
-                "wait_for_full": false
-            })),
-        )
-        .await;
-        next_type(&mut host, "room_join").await;
-        next_type(&mut host, "room_update").await;
-        send_json(
-            &mut guest,
-            create_message(json!({
-                "create": false,
-                "room": 1,
-                "player_name": "New Host",
-                "max_players": null
-            })),
-        )
-        .await;
-        next_type(&mut guest, "room_join").await;
-        next_type(&mut host, "room_started").await;
-        next_type(&mut guest, "room_started").await;
-
-        send_json(
-            &mut host,
-            json!({ "type": "player_move", "player": 1, "target": 2 }),
-        )
-        .await;
-        next_type(&mut host, "pause").await;
-        next_type(&mut guest, "pause").await;
-        let old_assignment = next_type(&mut host, "player_assignment").await;
-        let new_assignment = next_type(&mut guest, "player_assignment").await;
-        assert_eq!(old_assignment["player"], 2);
-        assert_eq!(old_assignment["role"], "client");
-        assert_eq!(new_assignment["player"], 1);
-        assert_eq!(new_assignment["role"], "host");
-        next_type(&mut host, "room_started").await;
-        next_type(&mut guest, "room_started").await;
-
-        send_json(
-            &mut guest,
-            json!({ "type": "pause", "frame": 0, "reason": "new_host_test" }),
-        )
-        .await;
-        assert_eq!(next_type(&mut host, "pause").await["player"], 1);
-        send_json(
-            &mut host,
-            json!({ "type": "pause", "frame": 0, "reason": "old_host_test" }),
-        )
-        .await;
-        assert!(
-            next_type(&mut host, "error").await["message"]
-                .as_str()
-                .unwrap()
-                .contains("Only the host")
-        );
-
-        host.close(None).await.unwrap();
-        guest.close(None).await.unwrap();
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn capacity_is_a_maximum_and_do_not_disturb_approves_joins() {
-        let (address, server) = spawn_server(false).await;
-        let url = format!("ws://{address}/netplay");
-        let (mut host, _) = connect_async(&url).await.unwrap();
-        let (mut guest, _) = connect_async(&url).await.unwrap();
-
-        send_json(
-            &mut host,
-            create_message(json!({
-                "max_players": 4,
-                "approval_required": true,
-                "wait_for_full": false,
-                "player_name": "Host"
-            })),
-        )
-        .await;
-        next_type(&mut host, "room_join").await;
-        next_type(&mut host, "room_update").await;
-
-        send_json(
-            &mut guest,
-            create_message(json!({
-                "create": false,
-                "room": 1,
-                "max_players": null,
-                "player_name": "Guest"
-            })),
-        )
-        .await;
-        let pending = next_type(&mut guest, "join_pending").await;
-        let request = next_type(&mut host, "join_request").await;
-        assert_eq!(request["player_name"], "Guest");
-        send_json(
-            &mut host,
-            json!({
-                "type": "join_decision",
-                "request_id": pending["request_id"],
-                "approved": true
-            }),
-        )
-        .await;
-        assert_eq!(
-            next_type(&mut host, "join_resolved").await["approved"],
-            true
-        );
-        assert_eq!(next_type(&mut guest, "room_join").await["player"], 2);
-        next_type(&mut host, "room_update").await;
-        next_type(&mut guest, "room_update").await;
-        assert_eq!(next_type(&mut host, "room_started").await["players"], 2);
-        next_type(&mut guest, "room_started").await;
-
-        host.close(None).await.unwrap();
-        guest.close(None).await.unwrap();
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn rom_cache_has_cors_and_requires_an_active_room() {
-        let (address, server) = spawn_server(true).await;
-        let http_url = format!("http://{address}/netplay/roms/");
-        let bytes = Bytes::from_static(b"test-only-rom-bytes");
-        let hash = format!("{:x}", Sha256::digest(&bytes));
-        let client = reqwest::Client::new();
-
-        let preflight = client
-            .request(reqwest::Method::OPTIONS, format!("{http_url}{hash}"))
-            .header("origin", "https://example.github.io")
-            .header("access-control-request-method", "PUT")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
-        assert_eq!(
-            preflight.headers()["access-control-allow-origin"],
-            HeaderValue::from_static("*")
-        );
-
-        let bad_upload = client
-            .put(format!("{http_url}{}", "b".repeat(64)))
-            .body(bytes.clone())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(bad_upload.status(), StatusCode::UNPROCESSABLE_ENTITY);
-
-        let upload = client
-            .put(format!("{http_url}{hash}"))
-            .body(bytes.clone())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(upload.status(), StatusCode::CREATED);
-        assert_eq!(
-            client
-                .get(format!("{http_url}{hash}"))
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::NOT_FOUND
-        );
-
-        let websocket_url = format!("ws://{address}/netplay");
-        let (mut host, _) = connect_async(websocket_url).await.unwrap();
-        send_json(
-            &mut host,
-            create_message(json!({ "rom_hash": hash.clone() })),
-        )
-        .await;
-        assert_eq!(next_json(&mut host).await["rom_available"], true);
-
-        let download = client
-            .get(format!("{http_url}{hash}"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(download.status(), StatusCode::OK);
-        assert_eq!(download.bytes().await.unwrap(), bytes);
-        host.close(None).await.unwrap();
-        server.abort();
-    }
-}
+mod tests;

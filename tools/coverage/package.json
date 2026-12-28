@@ -1,0 +1,16 @@
+{
+  "name": "m64wasm-unit-coverage",
+  "private": true,
+  "engines": { "node": "24.x" },
+  "devDependencies": {
+    "@babel/core": "7.29.21",
+    "@jridgewell/trace-mapping": "0.3.31",
+    "fake-indexeddb": "6.2.9",
+    "istanbul-lib-coverage": "3.2.2",
+    "istanbul-lib-instrument": "6.0.3",
+    "jsdom": "31.3.0",
+    "parse5": "8.1.1",
+    "typescript": "3.8.3",
+    "ws": "8.23.4"
+  }
+}
