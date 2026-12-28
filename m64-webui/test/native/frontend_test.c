@@ -29,7 +29,7 @@ static unsigned char disk[MAME_FORMAT_DUMP_SIZE];
 static m64p_cheat_code code = {0x80000010, 7};
 
 /* Capture the order as well as the absence of calls on rejected commands. */
-static const char *calls[5];
+static const char *calls[6];
 static size_t count;
 
 static void record(const char *name)
@@ -245,26 +245,29 @@ static void test_startup(void)
 
     assert(startup(FRONTEND_API_VERSION + 0x10000) == M64ERR_INCOMPATIBLE);
     EXPECT_CALLS("SetDebugCallback", "SetStateCallback", "DebugMessage");
-    fail_section = 1;
-    assert(startup(FRONTEND_API_VERSION) == M64ERR_INTERNAL);
-    EXPECT_CALLS("SetDebugCallback", "SetStateCallback", "ConfigInit", "ConfigOpenSection");
-    assert(CoreDoCommand(M64CMD_NOP, 0, NULL) == M64ERR_NOT_INIT);
-    /* The configuration service is still initialized after section allocation failed. */
+    /* A configuration service owned by another caller must survive a rejected startup. */
+    assert(ConfigInit("config", "data") == M64ERR_SUCCESS);
+    EXPECT_CALLS("ConfigInit");
     assert(startup(FRONTEND_API_VERSION) == M64ERR_INTERNAL);
     EXPECT_CALLS("SetDebugCallback", "SetStateCallback", "ConfigInit");
     assert(ConfigShutdown() == M64ERR_SUCCESS);
     EXPECT_CALLS("ConfigShutdown");
+
+    fail_section = 1;
+    assert(startup(FRONTEND_API_VERSION) == M64ERR_INTERNAL);
+    EXPECT_CALLS("SetDebugCallback", "SetStateCallback", "ConfigInit", "ConfigOpenSection",
+                 "ConfigShutdown");
+    assert(CoreDoCommand(M64CMD_NOP, 0, NULL) == M64ERR_NOT_INIT);
+    assert(!configured && !g_CoreConfig);
     fail_section = 0;
 
     /* Inject a rejected defaults request at the main module boundary. */
     fail_defaults = 1;
     assert(startup(FRONTEND_API_VERSION) == M64ERR_INTERNAL);
     EXPECT_CALLS("SetDebugCallback", "SetStateCallback", "ConfigInit", "ConfigOpenSection",
-                 "main_set_core_defaults");
+                 "main_set_core_defaults", "ConfigShutdown");
     assert(CoreShutdown() == M64ERR_NOT_INIT);
-    assert(count == 0);
-    assert(ConfigShutdown() == M64ERR_SUCCESS);
-    EXPECT_CALLS("ConfigShutdown");
+    assert(count == 0 && !configured && !g_CoreConfig);
     fail_defaults = 0;
 
     assert(startup(FRONTEND_API_VERSION) == M64ERR_SUCCESS);
@@ -488,6 +491,6 @@ int main(void)
     assert(CoreShutdown() == M64ERR_SUCCESS);
     EXPECT_CALLS("ConfigShutdown");
     assert(CoreDoCommand(M64CMD_NOP, 0, NULL) == M64ERR_NOT_INIT);
-    assert(count == 0 && !configured);
+    assert(count == 0 && !configured && !g_CoreConfig);
     return 0;
 }
