@@ -230,10 +230,9 @@ void SP_DMA_READ(void)
         do {
             offC = (count*length + *CR[0x0] + i) & 0x00001FF8ul;
             offD = (count*skip + *CR[0x1] + i) & 0x00FFFFF8ul;
-            *(pi64)(DMEM + offC) =
-                *(pi64)(DRAM + offD)
-              & (offD & ~MAX_DRAM_DMA_ADDR ? 0 : ~0) /* 0 if (addr > limit) */
-            ;
+            /* The DMA address bus is wider than installed RDRAM. */
+            *(pi64)(DMEM + offC) = offD <= MAX_DRAM_DMA_ADDR
+                ? *(pi64)(DRAM + offD) : 0;
             i += 0x008;
         } while (i < length);
     } while (count);
@@ -269,7 +268,8 @@ void SP_DMA_WRITE(void)
         do {
             offC = (count*length + *CR[0x0] + i) & 0x00001FF8ul;
             offD = (count*skip + *CR[0x1] + i) & 0x00FFFFF8ul;
-            *(pi64)(DRAM + offD) = *(pi64)(DMEM + offC);
+            if (offD <= MAX_DRAM_DMA_ADDR)
+                *(pi64)(DRAM + offD) = *(pi64)(DMEM + offC);
             i += 0x000008;
         } while (i < length);
     } while (count);

@@ -380,7 +380,8 @@ static void semaphore(void)
 
 static void dma(RSP_INFO info)
 {
-    static i64 cache[1024], ram[512];
+    enum { ram_words = 8 * 1024 * 1024 / sizeof(i64) };
+    static i64 cache[1024], ram[ram_words + 1];
     info.DMEM = (u8 *)cache;
     info.RDRAM = (u8 *)ram;
     cxd4InitiateRSP(info, NULL);
@@ -407,6 +408,31 @@ static void dma(RSP_INFO info)
     RUN(program);
     expect_cxd4_message(NULL);
     assert(cache[511] == -1 && cache[512] == 42 && cache[513] == 0);
+
+    /* The second doubleword is outside RDRAM. Reads yield zero; writes
+     * leave the adjacent guard untouched. The first word still transfers. */
+    const u32 read_edge[] = {MT(1, 0), MT(2, 1), MT(3, 2)};
+    const u32 write_edge[] = {MT(3, 3)};
+    SR[1] = 0;
+    SR[2] = 0x7ffff8;
+    ram[ram_words - 1] = 123;
+    ram[ram_words] = 456;
+    cache[1] = 111;
+    RUN(read_edge);
+    assert(cache[0] == 123 && cache[1] == 0);
+    cache[0] = 789;
+    cache[1] = 999;
+    RUN(write_edge);
+    assert(ram[ram_words - 1] == 789 && ram[ram_words] == 456);
+    assert(!*info.SP_DMA_BUSY_REG && !(*info.SP_STATUS_REG & SP_STATUS_DMA_BUSY));
+
+    /* A burst across the 24-bit bus boundary resumes at address zero. */
+    SR[2] = 0xfffff8;
+    RUN(read_edge);
+    assert(cache[0] == 0 && cache[1] == -1);
+    cache[1] = 99;
+    RUN(write_edge);
+    assert(ram[0] == 99 && ram[1] == 42);
 }
 
 void test_cxd4_scalar(RSP_INFO info)
