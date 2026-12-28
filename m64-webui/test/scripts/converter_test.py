@@ -48,6 +48,31 @@ def measure(paths, units):
                        for line, name in functions(program, classes)])
 
 
+def instrument(path):
+    # coverage.py arcs cannot distinguish operands on one line. Only probe
+    # primitive comparisons, preserving their values and lazy evaluation.
+    with open(path, 'rb') as source:
+        tree = ast.parse(source.read(), path)
+    sites = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.BoolOp):
+            continue
+        for index, expr in enumerate(node.values):
+            if not isinstance(expr, ast.Compare) or len(expr.ops) != 1:
+                raise ValueError('unsupported boolean expression')
+            key = len(sites)
+            sites.append([expr.lineno, expr.col_offset, index, 0, 0])
+            call = ast.Call(ast.Name('_observe', ast.Load()), [ast.Num(key), expr], [], None, None)
+            node.values[index] = ast.copy_location(call, expr)
+
+    def observe(key, value):
+        assert type(value) is bool
+        sites[key][3 + int(value)] += 1
+        return value
+
+    return compile(ast.fix_missing_locations(tree), path, 'exec'), observe, sites
+
+
 def controls():
     files = ['control.py', 'unused.py']
     for name in files:
@@ -56,21 +81,33 @@ def controls():
     active, idle = measure(files, lambda: execfile(files[0], {'yes': True}))
     assert active['functions'] == [[1, 'spare', 0]] and not idle['executed']
     assert (3, 4) in active['arcs'] and (3, 6) in active['possible'] and (3, 6) not in active['arcs']
+    with open('lazy.py', 'w') as script:
+        script.write('if x == 1 and y == 2:\n    raise AssertionError\n')
+    code, observe, sites = instrument('lazy.py')
+    exec code in {'x': 0, '_observe': observe}  # y must not be looked up
+    assert [s[3:] for s in sites] == [[1, 0], [0, 0]]
 
 
 def run(path, text):
     original = sys.stdin, sys.stdout
     try:
         sys.stdin, sys.stdout = StringIO(text), StringIO()
-        execfile(path, {})
+        if isinstance(path, tuple):
+            program, observe, _ = path
+            exec program in {'_observe': observe}
+        else:
+            execfile(path, {})
         return sys.stdout.getvalue()
     finally:
         sys.stdin, sys.stdout = original
 
 
-def cases():
+def cases(target):
     marker = '[12345678-90ABCDEF-C:45]'
     assert run(target, '') == ''
+    assert run(target, '[abc\n[abc]\n' + marker) == '//[abc\n//[abc]\n'
+    partial = 'Cheat10="Partial",81000000 ABC?\nCheat10_O=$42 Blue\n'
+    assert run(target, partial + marker) == ' cn Partial\n  81000000 ???? 0042:"Blue"\n'
     # A new game flushes the previous game's codes, not its own header.
     assert run(target, '// heading\n//---\n//----\nx\nxyz\nunknown\n' + marker) == '// heading\n//unknown\n'
     game = marker + '\nName=Race\x00r\n'
@@ -87,6 +124,9 @@ def cases():
 if __name__ == '__main__':
     target = os.path.abspath(sys.argv[1])
     controls()
-    report, = measure([target], cases)
+    report, = measure([target], lambda: cases(target))
+    probed = instrument(target)
+    cases(probed)
+    report['operands'] = probed[2]
     with open(sys.argv[2], 'w') as output:
         json.dump(report, output)

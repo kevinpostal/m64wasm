@@ -10,7 +10,8 @@ from inventory import digest, git, load, MANIFEST
 # Only admitted adapters run. Other obligations remain visible in the final summary.
 ADAPTERS = {
     'web': ('istanbul',),
-    'native': ('clang18', 'clang18-gles', 'clang18-thr', 'clang18-gles-thr'),
+    'native': ('clang18', 'clang18-gles', 'clang18-thr', 'clang18-gles-thr',
+               'pure-interpreter', 'cached-interpreter'),
     'isa': ('armv7-neon-elf', 'armv7-neon-macho', 'win64-nasm', 'win64-masm'),
     'php': ('xdebug',),
     'rust': ('llvm-branch',),

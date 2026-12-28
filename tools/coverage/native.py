@@ -28,7 +28,8 @@ def _tool(name):
 
 
 def collect(root: Path, out: Path, paths: list[str], variant: str):
-    targets = _targets(paths)
+    cpu = variant.endswith("-interpreter")
+    targets = {"interpreter": None} if cpu else _targets(paths)
     clang, profdata, cov = map(_tool, ("clang", "llvm-profdata", "llvm-cov"))
     with tempfile.TemporaryDirectory(prefix="m64-native-") as scratch:
         build = Path(scratch)
@@ -42,18 +43,20 @@ def collect(root: Path, out: Path, paths: list[str], variant: str):
         # Reuse the target's actual preprocessor flags, including SDK and defines.
         commands = json.loads((build / "compile_commands.json").read_bytes())
         for name, path in targets.items():
-            unit, = (c for c in commands if Path(c["file"]) == root / path
-                     and "-fcoverage-mapping" in c["command"])
-            args = shlex.split(unit["command"])
-            output = args.index("-o")
-            del args[output:output + 2]
-            args.remove("-c")
-            with (out / f"{name}.ast.json").open("wb") as ast:
-                subprocess.run([*args, "-fsyntax-only", "-Xclang", "-ast-dump=json"],
-                               cwd=unit["directory"], stdout=ast, check=True)
+            if not cpu:
+                unit, = (c for c in commands if Path(c["file"]) == root / path
+                         and "-fcoverage-mapping" in c["command"])
+                args = shlex.split(unit["command"])
+                output = args.index("-o")
+                del args[output:output + 2]
+                args.remove("-c")
+                with (out / f"{name}.ast.json").open("wb") as ast:
+                    subprocess.run([*args, "-fsyntax-only", "-Xclang", "-ast-dump=json"],
+                                   cwd=unit["directory"], stdout=ast, check=True)
             env = {**os.environ, "LLVM_PROFILE_FILE": str(build / f"{name}-%p.profraw")}
+            test = variant if cpu else name
             subprocess.run(["ctest", "--test-dir", build, "--output-on-failure", "--no-tests=error",
-                            "-R", f"^{name}$"], env=env, check=True)
+                            "-R", f"^{test}$"], env=env, check=True)
             profile, = build.glob(f"{name}-*.profraw")
             merged = out / f"{name}.profdata"
             subprocess.run([profdata, "merge", "-sparse", profile, "-o", merged], check=True)
@@ -175,11 +178,24 @@ HEADER_TARGETS = {
 
 def normalize(root: Path, out: Path, paths: list[str], variant: str) -> dict:
     records = {}
-    for target in _targets(paths):
+    cpu = variant.endswith("-interpreter")
+    for target in (["interpreter"] if cpu else _targets(paths)):
         report = json.loads((out / f"{target}.llvm.json").read_bytes())
         if report["type"] != "llvm.coverage.json.export" or report["version"] != "2.0.1":
             raise ValueError("Unsupported LLVM coverage export")
         data, = report["data"]
+        if cpu:
+            # Two consumers instantiate the instruction definitions with
+            # different operands and dispatch. The merged file summary is
+            # diagnostic only; never credit one expansion to both consumers.
+            files = {f["filename"].removeprefix("/source/"): f for f in data["files"]}
+            for path in paths:
+                file = files[path]
+                if not file["segments"] or not file["summary"]["lines"]["covered"]:
+                    raise ValueError(f"Missing {variant} execution for {path}")
+                records[path] = {"unmeasured": "LLVM merges instruction macro instances across "
+                                 "both interpreters; interpreter.llvm.json is diagnostic only"}
+            continue
         ast = json.loads((out / f"{target}.ast.json").read_bytes())
         for file in data["files"]:
             path = file["filename"].removeprefix("/source/")
