@@ -96,6 +96,13 @@ static void clip_reverse(void)
     set_VCE(0xff);
     COP2_C2[0x26](a, b); /* VCR */
     check_selection(clipped, 0, 0xecdc, 0);
+
+    /* The sum must be strictly negative for an opposite-sign lane to clip. */
+    i16 left[N] = {5, 3, 6, -5, -7, -5, 0, -32768};
+    i16 right[N] = {-5, -5, -5, 5, 4, 6, -1, 32767};
+    const i16 boundary[N] = {5, 4, 6, -5, -5, -5, 0, -32768};
+    COP2_C2[0x26](left, right);
+    check_selection(boundary, 0, 0x47d2, 0);
 }
 
 void test_cxd4_select(void)
