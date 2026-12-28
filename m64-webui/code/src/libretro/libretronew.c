@@ -30,6 +30,7 @@
 #include "api/m64p_frontend.h"
 #include "plugin/plugin.h"
 #include "api/m64p_types.h"
+#include "r4300/cached_interp.h"
 #include "r4300/r4300.h"
 #include "memory/memory.h"
 #include "main/main.h"
@@ -1281,12 +1282,23 @@ void retro_unload_game_new(void)
     first_time = 1;
 
 #ifdef NO_LIBCO
-    EmuThreadStep();
+    /* We are already between frames. Stepping after setting stop would
+     * wait forever: retro_return() no longer signals a frame boundary. */
+    if (emu_initialized)
+    {
+        if (r4300emu == CORE_INTERPRETER)
+            free_blocks();
+        mupen_main_exit();
+    }
 #else
     co_switch(game_thread);
 #endif
 
     CoreDoCommand(M64CMD_ROM_CLOSE, 0, NULL);
+#ifdef NO_LIBCO
+    CoreShutdown();
+    deinit_audio_libretro();
+#endif
     emu_initialized = false;
     free(cart_data);
     cart_data = NULL;
