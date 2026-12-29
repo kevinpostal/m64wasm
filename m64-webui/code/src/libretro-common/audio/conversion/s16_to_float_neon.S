@@ -33,6 +33,10 @@
 .globl _convert_s16_float_asm
 #ifndef __MACH__
 .type _convert_s16_float_asm, %function
+#elif defined(__thumb__)
+.thumb
+.thumb_func convert_s16_float_asm
+.thumb_func _convert_s16_float_asm
 #endif
 # convert_s16_float_asm(float *out, const int16_t *in, size_t samples, const float *gain)
 convert_s16_float_asm:

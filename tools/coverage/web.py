@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 
 
@@ -16,7 +17,54 @@ def _tests(root):
     return tests
 
 
-def collect(root: Path, out: Path, paths: list[str]):
+# These macros have no arguments and contain one plain JS call. A new form
+# needs a real source map; never silently skip it or infer a span from glue.
+INLINE = re.compile(r'\bEM_ASM\(\s*(?P<text>\w+(?:\.\w+)+\(\);)\s*\);', re.ASCII)
+EMBED = re.compile(r'\b(?:EM_ASM|EM_JS|emscripten_run_script)\w*')
+
+
+def _inline(root, file):
+    source = (root / file).read_text(encoding='utf-8')
+    matches = list(INLINE.finditer(source))
+    _require(matches and [m.start() for m in matches] == [m.start() for m in EMBED.finditer(source)],
+             f'unsupported Emscripten inline script: {file}')
+    for match in matches:
+        prefix = source[:match.start('text')]
+        column = len(prefix.rpartition('\n')[2].encode('utf-16-le')) // 2
+        yield match[0], {'key': f'{file}#{match.start()}', 'text': match['text'],
+                         'line': prefix.count('\n') + 1, 'column': column}
+
+
+def _collect_inline(root, out, paths):
+    sources, parts = [], []
+    for file in paths:
+        target = out / Path(file).name
+        sources.append(target)
+        with target.open('w') as unit:
+            print('#include <emscripten.h>', file=unit)
+            if target.suffix == '.cpp':
+                print('extern "C" {', file=unit)
+            for i, (macro, part) in enumerate(_inline(root, file)):
+                parts.append(part)
+                print(f'EMSCRIPTEN_KEEPALIVE void {target.stem}_{i}(void) {{ {macro} }}', file=unit)
+            if target.suffix == '.cpp':
+                print('}', file=unit)
+    for name, text in [('control', 'function never() { myApp.unused(); } if (globalThis.location) location.reload.call(location);'),
+                       ('untouched', 'myApp.untouched();')]:
+        target = out / f'{name}.c'
+        target.write_text('#include <emscripten.h>\n'
+                          f'EMSCRIPTEN_KEEPALIVE void {name}(void) {{ EM_ASM({text}); }}\n')
+        sources.append(target)
+        parts.append({'key': name, 'text': text})
+    subprocess.run(['emcc', *sources, '-O0', '--no-entry', '-sENVIRONMENT=node', '-sMODULARIZE=1',
+                    '-sSINGLE_FILE=1', '-sWASM_ASYNC_COMPILATION=0', '-o', out / 'callbacks.js'], check=True)
+    subprocess.run(['node', 'm64-webui/test/emscripten/callbacks.cjs', out.resolve()],
+                   cwd=root, input=json.dumps(parts), text=True, check=True)
+
+
+def collect(root: Path, out: Path, paths: list[str], variant: str):
+    if variant == 'emscripten-inline':
+        return _collect_inline(root, out, paths)
     subprocess.run(['node', Path(__file__).with_suffix('.cjs').resolve(), out.resolve()],
                    cwd=root, input=json.dumps({'sources': paths, 'tests': _tests(root)}),
                    text=True, check=True)
@@ -92,7 +140,32 @@ def _points(parts):
     return result
 
 
-def normalize(root: Path, out: Path, paths: list[str]) -> dict:
+def _normalize_inline(root, out, paths):
+    raw = _read(out / 'inline.json')
+    seed = raw['seed']
+    glue = (out / 'callbacks.js').read_text(encoding='utf-8')
+    by_file = {file: [] for file in paths}
+    expected = set()
+    for file in paths:
+        for _, part in _inline(root, file):
+            key, line, col = part['key'], part['line'], part['column']
+            expected.add(key)
+            item = seed[key]
+            loc = {'start': {'line': line, 'column': col},
+                   'end': {'line': line, 'column': col + len(part['text'])}}
+            _require(glue.count(part['text']) == 1 and item['path'] == key and
+                     item['statementMap'] == {'0': loc} and item['s'] == {'0': 0} and
+                     not any(item[k] for k in ('fnMap', 'branchMap', 'f', 'b')),
+                     f'invalid EM_ASM statement map: {key}')
+            by_file[file].append(item)
+    _require(seed.keys() == expected, 'unexpected EM_ASM source')
+    _merge(seed, raw['hits'])
+    return {file: _points(parts) for file, parts in by_file.items()}
+
+
+def normalize(root: Path, out: Path, paths: list[str], variant: str) -> dict:
+    if variant == 'emscripten-inline':
+        return _normalize_inline(root, out, paths)
     raw = _read(out / 'seed.json')
     seed = raw['seed']
     by_file = {file: [] for file in paths}

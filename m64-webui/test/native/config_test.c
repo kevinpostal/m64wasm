@@ -24,11 +24,28 @@ unsigned angrylion_get_vi(void)
 /* Fail a single allocation. Match strings by content, not by allocation order. */
 static int fail_malloc;
 static const char *fail_copy;
+static size_t live_allocations;
+
+static void *allocated(void *memory)
+{
+    if (memory)
+        ++live_allocations;
+    return memory;
+}
+
+void config_free(void *memory)
+{
+    if (memory) {
+        assert(live_allocations > 0);
+        --live_allocations;
+    }
+    free(memory);
+}
 
 void *config_malloc(size_t size)
 {
     if (!fail_malloc)
-        return malloc(size);
+        return allocated(malloc(size));
     fail_malloc = 0;
     errno = ENOMEM;
     return NULL;
@@ -37,7 +54,7 @@ void *config_malloc(size_t size)
 char *config_strdup(const char *text)
 {
     if (!fail_copy || strcmp(text, fail_copy) != 0)
-        return strdup(text);
+        return allocated(strdup(text));
     fail_copy = NULL;
     errno = ENOMEM;
     return NULL;
@@ -194,14 +211,41 @@ static void check_conversions(m64p_handle core)
     assert(!strcmp(ConfigGetParamString(core, "Speed"), "2.750000"));
 }
 
+static void check_foreign_handle(m64p_handle core)
+{
+    unsigned char other = 42;
+    m64p_handle handle = &other;
+    int value = 123;
+    unsigned calls = 0;
+    m64p_type type = M64TYPE_FLOAT;
+
+    assert(ConfigListParameters(handle, &calls, next_parameter) == M64ERR_INPUT_INVALID);
+    assert(calls == 0);
+    assert(ConfigSetParameter(handle, "Count", M64TYPE_INT, &value) == M64ERR_INPUT_INVALID);
+    assert(ConfigGetParameter(handle, "Count", M64TYPE_INT, &value, sizeof(value)) == M64ERR_INPUT_INVALID);
+    assert(ConfigGetParameterType(handle, "Count", &type) == M64ERR_INPUT_INVALID);
+    assert(value == 123 && type == M64TYPE_FLOAT);
+    assert(ConfigGetParameterHelp(handle, "Count") == NULL);
+    assert(ConfigSetDefaultInt(handle, "Count", 1, NULL) == M64ERR_INPUT_INVALID);
+    assert(ConfigSetDefaultFloat(handle, "Speed", 2.5f, NULL) == M64ERR_INPUT_INVALID);
+    assert(ConfigSetDefaultBool(handle, "Enabled", 1, NULL) == M64ERR_INPUT_INVALID);
+    assert(ConfigSetDefaultString(handle, "Profile", "other", NULL) == M64ERR_INPUT_INVALID);
+    EXPECT_ERROR("ConfigSectionHandle invalid", ConfigGetParamInt(handle, "Count") == 0);
+    EXPECT_ERROR("ConfigSectionHandle invalid", ConfigGetParamFloat(handle, "Speed") == 0.0f);
+    EXPECT_ERROR("ConfigSectionHandle invalid", ConfigGetParamBool(handle, "Enabled") == 0);
+    EXPECT_ERROR("ConfigSectionHandle invalid", ConfigGetParamString(handle, "Profile")[0] == '\0');
+    assert(other == 42 && !ConfigHasUnsavedChanges(NULL));
+    check_values(core);
+}
+
 static void check_rejections(m64p_handle core)
 {
     int i = 99;
     float f = 99.0f;
     char text[] = "guard";
     m64p_type type = M64TYPE_BOOL;
-    const m64p_type invalid[] = {(m64p_type)0, (m64p_type)5};
-    for (unsigned n = 0; n < 2; ++n) {
+    const m64p_type invalid[] = {(m64p_type)-1, (m64p_type)0, (m64p_type)5};
+    for (unsigned n = 0; n < sizeof(invalid) / sizeof(invalid[0]); ++n) {
         assert(ConfigSetParameter(core, "Profile", invalid[n], &i) == M64ERR_INPUT_ASSERT);
         assert(ConfigSetParameter(core, "Missing", invalid[n], &i) == M64ERR_INPUT_ASSERT);
         assert(ConfigGetParameter(core, "Count", invalid[n], &i, sizeof(i)) == M64ERR_INPUT_ASSERT);
@@ -247,6 +291,8 @@ static void check_rejections(m64p_handle core)
     EXPECT_ERROR("Input assertion", ConfigGetParamBool(NULL, "Enabled") == 0);
     EXPECT_ERROR("Input assertion", ConfigGetParamFloat(NULL, "Speed") == 0.0f);
     EXPECT_ERROR("Input assertion", ConfigGetParamString(NULL, "Profile")[0] == '\0');
+    EXPECT_ERROR("Input assertion", ConfigGetParamInt(core, NULL) == 0);
+    EXPECT_ERROR("Input assertion", ConfigGetParamBool(core, NULL) == 0);
     EXPECT_ERROR("Input assertion", ConfigGetParamFloat(core, NULL) == 0.0f);
     EXPECT_ERROR("Input assertion", ConfigGetParamString(core, NULL)[0] == '\0');
     EXPECT_ERROR("Missing", ConfigGetParamInt(core, "Missing") == 0);
@@ -282,6 +328,10 @@ static void check_snapshot(m64p_handle core)
     assert(!ConfigHasUnsavedChanges(NULL));
     assert(ConfigSetParameter(core, "Profile", M64TYPE_STRING, "new") == M64ERR_SUCCESS);
     assert(ConfigHasUnsavedChanges("Core"));
+    /* Saving another section must not commit or discard Core's pending edits. */
+    assert(ConfigSaveSection("Video") == M64ERR_SUCCESS);
+    assert(!ConfigHasUnsavedChanges("Video") && ConfigHasUnsavedChanges("Core"));
+    assert(!strcmp(ConfigGetParamString(core, "Profile"), "new"));
     assert(ConfigRevertChanges("cOre") == M64ERR_SUCCESS);
     core = open_section("Core");
     check_values(core);
@@ -346,39 +396,73 @@ static void check_allocation_failures(m64p_handle core)
     assert(ConfigRevertChanges("Core") == M64ERR_NO_MEMORY && !fail_malloc);
     fail_copy = "Speed";
     assert(ConfigRevertChanges("Core") == M64ERR_NO_MEMORY && !fail_copy);
+    /* If copying the saved string fails, the partially restored section
+     * must release all its storage and leave the active edits intact. */
+    size_t before_revert = live_allocations;
+    fail_copy = "12.5";
+    assert(ConfigRevertChanges("Core") == M64ERR_NO_MEMORY && !fail_copy);
+    assert(live_allocations == before_revert);
+    assert(!strcmp(ConfigGetParamString(core, "Profile"), "12.5"));
     assert(ConfigGetParamInt(core, "Count") == 8 && ConfigHasUnsavedChanges("Core"));
     assert(ConfigRevertChanges("Core") == M64ERR_SUCCESS);
     core = open_section("Core");
     check_values(core);
 
-    /* An out-of-memory string replacement can leave an unreadable value.
-     * The comparison must diagnose it, and revert must restore the snapshot. */
+    /* A failed replacement preserves the old value and the clean state. */
     fail_copy = "replacement";
     assert(ConfigSetParameter(core, "Profile", M64TYPE_STRING, "replacement") == M64ERR_NO_MEMORY);
     assert(!fail_copy);
-    EXPECT_ERROR("Profile", ConfigHasUnsavedChanges("Core") == 1);
-    assert(ConfigRevertChanges("Core") == M64ERR_SUCCESS);
-    core = open_section("Core");
+    assert(!ConfigHasUnsavedChanges("Core"));
     check_values(core);
 
-    /* SaveFile does not propagate copy errors. Check the actual dirty state
-     * and the ability to retry rather than treating its return as evidence. */
+    /* Neither a failed value allocation nor a failed key allocation adds a key. */
+    size_t before_insert = live_allocations;
+    fail_copy = "replacement";
+    assert(ConfigSetParameter(core, "New", M64TYPE_STRING, "replacement") == M64ERR_NO_MEMORY && !fail_copy);
+    fail_copy = "New";
+    assert(ConfigSetParameter(core, "New", M64TYPE_STRING, "replacement") == M64ERR_NO_MEMORY && !fail_copy);
+    assert(live_allocations == before_insert);
+    check_values(core);
+
+    assert(ConfigSetParameter(core, "Profile", M64TYPE_STRING, "replacement") == M64ERR_SUCCESS);
+    assert(ConfigHasUnsavedChanges("Core"));
+    assert(ConfigSaveFile() == M64ERR_SUCCESS && !ConfigHasUnsavedChanges(NULL));
+    assert(ConfigSetParameter(core, "Profile", M64TYPE_STRING, "edited") == M64ERR_SUCCESS);
+    assert(ConfigRevertChanges("Core") == M64ERR_SUCCESS);
+    core = open_section("Core");
+    assert(!strcmp(ConfigGetParamString(core, "Profile"), "replacement"));
+
+    /* A failed snapshot does not discard the previously saved settings. */
     assert(ConfigSetParameter(core, "Count", M64TYPE_INT, &(int){8}) == M64ERR_SUCCESS);
+    size_t before_save = live_allocations;
     fail_copy = "Speed";
-    (void)ConfigSaveFile();
+    assert(ConfigSaveFile() == M64ERR_NO_MEMORY);
     assert(!fail_copy && ConfigHasUnsavedChanges("Core"));
+    assert(live_allocations == before_save);
     assert(ConfigGetParamInt(core, "Count") == 8);
-    assert(ConfigSetParameter(core, "Count", M64TYPE_INT, &(int){-7}) == M64ERR_SUCCESS);
+    assert(ConfigRevertChanges("Core") == M64ERR_SUCCESS);
+    core = open_section("Core");
+    assert(ConfigGetParamInt(core, "Count") == -7);
+    assert(!strcmp(ConfigGetParamString(core, "Profile"), "replacement"));
+    assert(ConfigSetParameter(core, "Profile", M64TYPE_STRING, "12.5") == M64ERR_SUCCESS);
     assert(ConfigSaveFile() == M64ERR_SUCCESS && !ConfigHasUnsavedChanges(NULL));
     check_values(core);
 }
 
 static void check_frontend_options(m64p_handle video)
 {
-    assert(ConfigSetDefaultInt(video, "ScreenWidth", 640, NULL) == M64ERR_SUCCESS);
+    const struct { const char *name; int value; } options[] = {
+        {"ScreenWidth", 640}, {"ScreenHeight", 480}, {"R4300Emulator", 2},
+        {"DisableExtraMem", 1}, {"BootDevice", 1}, {"Unmapped", 73},
+    };
+    for (size_t i = 0; i < sizeof(options) / sizeof(*options); ++i) {
+        assert(ConfigSetDefaultInt(video, options[i].name, options[i].value, NULL) == M64ERR_SUCCESS);
+        assert(ConfigGetParamInt(video, options[i].name) == options[i].value);
+    }
     assert(ConfigSetDefaultBool(video, "64DD", 1, NULL) == M64ERR_SUCCESS);
-    assert(ConfigGetParamInt(video, "ScreenWidth") == 640);
     assert(ConfigGetParamBool(video, "64DD") == 1);
+    assert(ConfigSetParameter(video, "64DD", M64TYPE_BOOL, &(int){0}) == M64ERR_SUCCESS);
+    assert(ConfigGetParamBool(video, "64DD") == 0);
     CFG_HLE_GFX = 1;
     CFG_HLE_AUD = 0;
     assert(ConfigGetParamBool(video, "DisplayListToGraphicsPlugin") == 1);
@@ -439,12 +523,14 @@ int main(void)
     assert(ConfigSaveFile() == M64ERR_SUCCESS && !ConfigHasUnsavedChanges(NULL));
     check_conversions(core);
     check_rejections(core);
+    check_foreign_handle(core);
     check_snapshot(core);
     check_allocation_failures(open_section("Core"));
     check_frontend_options(video);
     assert(ConfigHasUnsavedChanges("Video") && !ConfigHasUnsavedChanges("Core"));
     assert(ConfigSaveFile() == M64ERR_SUCCESS && !ConfigHasUnsavedChanges(NULL));
     assert(ConfigShutdown() == M64ERR_SUCCESS);
+    assert(live_allocations == 0);
     check_uninitialized();
     assert(ConfigInit("config", "data") == M64ERR_SUCCESS);
     check_sections((const char *[]){NULL});

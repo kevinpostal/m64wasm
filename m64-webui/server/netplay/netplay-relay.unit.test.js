@@ -312,6 +312,8 @@ test('invalid create and matchmake requests do not reserve a room or a slot', (t
         for (const value of values) peer.expectError({ ...create, [field]: value }, reason);
     }
     peer.expectError({ ...join, matchmake: true }, /game name/);
+    peer.expectError({ ...create, create: false, matchmake: true, player_name: '   ' }, /Player name/);
+    peer.expectError({ ...join, player_name: '!' }, /Player name/);
     assert.deepEqual(request('GET', '/').body, {
         service: 'n64wasm-netplay-relay', protocol: 7, rom_cache_enabled: false, rooms: 0, available_rooms: []
     });
@@ -603,24 +605,57 @@ test('a late join pauses existing players; disconnection pauses and restarts for
     assert.deepEqual(client.drain(), []);
 });
 
-test('late closes and stale messages after slot reuse cannot reach a different room', (t) => {
-    const { connect, request, tick } = fixture(t, { emptyRoomTtlMs: 5 });
+test('late guest messages and close cannot impersonate or evict a replacement', (t) => {
+    const { connect } = fixture(t);
     const [host, departing] = pair(connect, { max_players: 2 });
-    // During a close handshake the slot can be filled before the old
-    // connection emits close. Deliver the old close after that admission.
     departing.readyState = 2;
     const replacement = connect();
-    replacement.receive(join);
+    replacement.receive({ ...join, player_name: 'New' });
     assert.equal(replacement.drain()[0].player, 2);
+    assert.equal(host.drain().at(-1).type, 'room_started');
+
+    departing.receive({ type: 'player_settings', player_name: 'Old' });
+    departing.receive({ type: 'input', frame: 7 });
     departing.disconnect();
+    assert.deepEqual(host.drain(), []);
+    assert.deepEqual(replacement.drain(), []);
+    replacement.receive({ type: 'input', frame: 8 });
+    assert.deepEqual(host.drain(), [{ type: 'input', player: 2, frame: 8 }]);
     host.disconnect();
-    const [otherHost, otherClient] = pair(connect);
-    replacement.receive({ type: 'rom_ready' });
+    const promoted = replacement.drain().find(message => message.type === 'room_join');
+    assert.equal(promoted.role, 'host');
+    assert.deepEqual(promoted.player_list, [{ player: 1, name: 'New' }]);
+});
+
+test('replacing a closing host revokes its authority over the new match', (t) => {
+    const { connect } = fixture(t);
+    const former = connect();
+    former.receive(create);
+    former.readyState = 2;
+    const host = connect();
+    host.receive(join);
+    assert.equal(host.drain()[0].role, 'host');
+    const guest = connect();
+    guest.receive(join);
+    assert.equal(guest.drain().at(-1).type, 'room_started');
+    host.drain();
+    former.receive(Buffer.of(255));
+    former.disconnect();
+    assert.deepEqual(host.drain(), []);
+    host.receive(Buffer.of(7));
+    assert.deepEqual(guest.drain(), [Buffer.of(7)]);
+});
+
+test('a delayed close after room expiry cannot reach a different room', (t) => {
+    const { connect, request, tick } = fixture(t, { emptyRoomTtlMs: 5 });
+    const [host, departing] = pair(connect);
+    departing.readyState = 2;
+    host.disconnect();
     tick(6);
-    request('GET', '/');
-    replacement.receive({ type: 'error', message: 'late notice' });
-    assert.deepEqual(replacement.drain().at(-1), { type: 'error', message: 'The room has not started.' });
-    replacement.disconnect();
+    assert.equal(request('GET', '/').body.rooms, 0);
+    const [otherHost, otherClient] = pair(connect);
+    departing.receive({ type: 'rom_ready' });
+    departing.disconnect();
     assert.deepEqual(otherHost.drain(), []);
     assert.deepEqual(otherClient.drain(), []);
 });
@@ -687,4 +722,111 @@ test('state, inputs and diagnostics have distinct senders and recipients in a ru
     host.receive(bytes);
     assert.deepEqual(observer.drain(), []);
     assert.deepEqual(client.drain(), [bytes]);
+});
+
+test('players joining without names appear with generated names in room information', (t) => {
+    const { connect } = fixture(t);
+    pair(connect);
+    const browser = connect();
+    browser.receive(info);
+    assert.deepEqual(browser.drain()[0].player_list,
+        [{ player: 1, name: 'Player_1' }, { player: 2, name: 'Player_2' }]);
+    browser.receive(list);
+    const [listed] = browser.drain();
+    assert.equal(listed.type, 'room_list');
+    assert.deepEqual(listed.rooms[0].player_list,
+        [{ player: 1, name: 'Player_1' }, { player: 2, name: 'Player_2' }]);
+});
+
+test('a closing peer still in the room is excluded from updates and host promotion', (t) => {
+    const { connect } = fixture(t);
+    const [host, client] = pair(connect);
+    const third = connect();
+    third.receive(join);
+    host.drain();
+    client.drain();
+    third.drain();
+    client.readyState = 2; // CLOSING, but its close event has not arrived.
+    host.receive({ type: 'player_settings', player_name: 'Host' });
+    const [update] = host.drain();
+    assert.deepEqual(update.player_slots, [1, 3]);
+    assert.deepEqual(update.player_list,
+        [{ player: 1, name: 'Host' }, { player: 3, name: 'Player_3' }]);
+    assert.deepEqual(third.drain(), [update]);
+    assert.deepEqual(client.drain(), []);
+    host.disconnect();
+    const promoted = third.drain().find(message => message.type === 'room_join');
+    assert.equal(promoted.role, 'host');
+    assert.equal(promoted.player, 1);
+    assert.deepEqual(promoted.player_list, [{ player: 1, name: 'Player_3' }]);
+    assert.deepEqual(client.drain(), []);
+});
+
+test('room summaries fall back to generated names for players without a stored name', (t) => {
+    const { connect, relay } = fixture(t);
+    pair(connect);
+    relay.rooms.get(1).playerNames.delete(2);
+    const browser = connect();
+    browser.receive(info);
+    assert.deepEqual(browser.drain()[0].player_list,
+        [{ player: 1, name: 'Player_1' }, { player: 2, name: 'Player_2' }]);
+});
+
+test('slot moves fall back to generated names for players without stored names', (t) => {
+    const { connect, relay } = fixture(t);
+    const [host, client] = pair(connect);
+    const third = connect();
+    third.receive(join);
+    host.drain();
+    client.drain();
+    third.drain();
+    const room = relay.rooms.get(1);
+    room.playerNames.delete(2);
+    room.playerNames.delete(3);
+    host.receive({ ...move, target: 3 });
+    const started = host.drain().find(message => message.type === 'room_started');
+    assert.deepEqual(started.player_list, [
+        { player: 1, name: 'Player_1' },
+        { player: 2, name: 'Player_3' },
+        { player: 3, name: 'Player_2' }
+    ]);
+    assert.deepEqual(client.drain().find(message => message.type === 'player_assignment'),
+        { type: 'player_assignment', room: 1, role: 'client', player: 3 });
+    assert.deepEqual(third.drain().find(message => message.type === 'player_assignment'),
+        { type: 'player_assignment', room: 1, role: 'client', player: 2 });
+});
+
+test('host promotion falls back to the generated name for a nameless replacement', (t) => {
+    const { connect, relay } = fixture(t);
+    const [host, client] = pair(connect);
+    relay.rooms.get(1).playerNames.delete(2);
+    host.disconnect();
+    const promoted = client.drain().find(message => message.type === 'room_join');
+    assert.equal(promoted.role, 'host');
+    assert.equal(promoted.player, 1);
+    assert.deepEqual(promoted.player_list, [{ player: 1, name: 'Player_2' }]);
+});
+
+test('forwarding to a missing host socket drops the message without crashing', (t) => {
+    const { connect, relay } = fixture(t);
+    const [host, client] = pair(connect);
+    const room = relay.rooms.get(1);
+    room.players.set(1, undefined);
+    client.receive({ type: 'state_hash', frame: 9 });
+    assert.deepEqual(host.drain(), []);
+    assert.deepEqual(client.drain(), []);
+    room.players.set(1, host);
+});
+
+test('a player slot without a socket is excluded from room information', (t) => {
+    const { connect, relay } = fixture(t);
+    const [host, client] = pair(connect);
+    const room = relay.rooms.get(1);
+    room.players.set(2, undefined);
+    const browser = connect();
+    browser.receive(info);
+    const [summary] = browser.drain();
+    assert.deepEqual(summary.player_slots, [1]);
+    assert.deepEqual(summary.player_list, [{ player: 1, name: 'Player_1' }]);
+    room.players.set(2, client);
 });

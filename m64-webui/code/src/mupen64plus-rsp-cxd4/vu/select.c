@@ -326,8 +326,11 @@ INLINE static void do_cr(pi16 VD, pi16 VS, pi16 VT)
         ge[i] = (cmp[i] >= VT[i]);
 #endif
     for (i = 0; i < N; i++)
-        VC[i] ^= sn[i]; /* if (sn == ~0) {VT = ~VT;} else {VT =  VT;} */
-    merge(cmp, sn, le, ge);
+    {
+        VC[i] ^= sn[i];
+        /* sn is a bit mask (0/-1), not an arithmetic merge weight. */
+        cmp[i] = sn[i] ? le[i] : ge[i];
+    }
     merge(VACC_L, cmp, VC, VS);
     vector_copy(VD, VACC_L);
 

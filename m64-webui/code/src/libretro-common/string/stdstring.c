@@ -65,8 +65,8 @@ char *string_replace_substring(const char *in,
    char        *outat = NULL;
 
    /* if either pattern or replacement is NULL,
-    * duplicate in and let caller handle it. */
-   if (!pattern || !replacement)
+    * or pattern is empty, duplicate in and let caller handle it. */
+   if (!pattern || !replacement || !*pattern)
    #ifdef _WIN32
       return _strdup(in);
    #else
@@ -153,6 +153,7 @@ char *word_wrap(char* buffer, const char *string, int line_width, bool unicode)
 {
    unsigned i   = 0;
    unsigned len = (unsigned)strlen(string);
+   int last_break_space = -1;
 
    while (i < len)
    {
@@ -207,6 +208,12 @@ char *word_wrap(char* buffer, const char *string, int line_width, bool unicode)
             if (string[k] != ' ')
                continue;
 
+            /* Already broke at this space: rewinding to it again
+             * would recopy the same segment without progress. */
+            if (k == last_break_space)
+               break;
+
+            last_break_space = k;
             buffer[k] = '\n';
             /* set string index back to character after this one */
             i         = k + 1;

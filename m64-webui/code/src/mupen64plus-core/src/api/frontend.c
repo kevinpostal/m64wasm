@@ -77,11 +77,13 @@ EXPORT m64p_error CALL CoreStartup(int APIVersion, const char *ConfigPath, const
         return M64ERR_INTERNAL;
 
     /* set default configuration parameter values for Core */
-    if (ConfigOpenSection("Core", &g_CoreConfig) != M64ERR_SUCCESS || g_CoreConfig == NULL)
+    if (ConfigOpenSection("Core", &g_CoreConfig) != M64ERR_SUCCESS ||
+        !main_set_core_defaults())
+    {
+        ConfigShutdown();
+        g_CoreConfig = NULL;
         return M64ERR_INTERNAL;
-
-    if (!main_set_core_defaults())
-        return M64ERR_INTERNAL;
+    }
 
     l_CoreInit = 1;
     return M64ERR_SUCCESS;
@@ -93,6 +95,7 @@ EXPORT m64p_error CALL CoreShutdown(void)
         return M64ERR_NOT_INIT;
 
     ConfigShutdown();
+    g_CoreConfig = NULL;
 
     l_CoreInit = 0;
     return M64ERR_SUCCESS;
@@ -225,8 +228,6 @@ EXPORT m64p_error CALL CoreDoCommand(m64p_command Command, int ParamInt, void *P
         default:
             return M64ERR_INPUT_INVALID;
     }
-
-    return M64ERR_INTERNAL;
 }
 
 EXPORT m64p_error CALL CoreSetAudioInterfaceBackend(const struct m64p_audio_backend* backend)

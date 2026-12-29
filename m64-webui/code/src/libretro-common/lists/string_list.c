@@ -64,8 +64,8 @@ static bool string_list_capacity(struct string_list *list, size_t cap)
    if (!new_data)
       return false;
 
-   if (cap > list->cap)
-      memset(&new_data[list->cap], 0, sizeof(*new_data) * (cap - list->cap));
+   /* All private callers grow the list (32, then doubling) after allocation. */
+   memset(&new_data[list->cap], 0, sizeof(*new_data) * (cap - list->cap));
 
    list->elems = new_data;
    list->cap   = cap;

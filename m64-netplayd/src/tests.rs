@@ -710,6 +710,84 @@ mod unit {
         }
     }
 
+    struct Offer<'a> {
+        route: &'a str,
+        response: &'a std::cell::Cell<u16>,
+        handshake: tokio::sync::oneshot::Receiver<Result<(), String>>,
+        closed: mpsc::UnboundedSender<(u32, Vec<u8>)>,
+    }
+
+    impl SessionOffer for Offer<'_> {
+        type Connection = mpsc::UnboundedSender<(u32, Vec<u8>)>;
+
+        fn path(&self) -> &str { self.route }
+        fn ip(&self) -> IpAddr { ip() }
+
+        async fn not_found(self) { self.response.set(404); }
+        async fn too_many_requests(self) { self.response.set(429); }
+
+        async fn accept(self) -> Result<Self::Connection, String> {
+            self.response.set(200);
+            self.handshake.await.unwrap()?;
+            Ok(self.closed)
+        }
+
+        fn close(connection: &Self::Connection, code: u32, reason: &[u8]) {
+            connection.send((code, reason.to_vec())).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn webtransport_rejects_before_accept_and_rechecks_capacity_after_handshake() {
+        let app = AppState::new(Config { max_connections: 1, ..test_config(false) });
+        let response = std::cell::Cell::new(0);
+        let (closed, mut events) = mpsc::unbounded_channel();
+        let offer = |route| {
+            let (complete, handshake) = tokio::sync::oneshot::channel();
+            (complete, Offer { route, response: &response, handshake, closed: closed.clone() })
+        };
+        let (occupied, existing) = connect(&app);
+        for (path, status) in [("/wrong", 404), ("/netplay", 429)] {
+            let (_, request) = offer(path);
+            assert!(admit_session(&app, request).await.unwrap().is_none());
+            assert_eq!(response.get(), status);
+        }
+        assert!(!existing.is_closed());
+        app.disconnect(occupied);
+
+        let (finish, request) = offer("/");
+        finish.send(Err("handshake reset".into())).unwrap();
+        assert!(matches!(admit_session(&app, request).await, Err(e) if e == "handshake reset"));
+        assert!(app.registration_available(ip()));
+        assert!(events.try_recv().is_err());
+
+        response.set(0);
+        let (finish, request) = offer("/netplay");
+        let pending = admit_session(&app, request);
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert_eq!(response.get(), 200);
+        let (other, other_rx) = connect(&app);
+        finish.send(Ok(())).unwrap();
+        assert!(pending.await.unwrap().is_none());
+        let (code, reason) = events.try_recv().unwrap();
+        assert_eq!(code, 2);
+        assert_eq!(reason, b"This netplay relay is at its connection limit.");
+        assert!(!other_rx.is_closed());
+        app.disconnect(other);
+
+        let (finish, request) = offer("/");
+        finish.send(Ok(())).unwrap();
+        let mut session = admit_session(&app, request).await.unwrap().unwrap();
+        assert_eq!(session.ip, ip());
+        assert!(!app.registration_available(ip()));
+        app.process(session.connection_id, Incoming::Ping(Bytes::from_static(b"probe")));
+        assert!(matches!(session.receiver.try_recv(), Ok(Outbound::Pong(b)) if b == "probe"));
+        app.disconnect(session.connection_id);
+        assert!(session.receiver.is_closed() && app.registration_available(ip()));
+        assert!(events.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn stream_accept_errors_release_registration_and_only_reject_wrong_preface() {
         let app = AppState::new(test_config(false));

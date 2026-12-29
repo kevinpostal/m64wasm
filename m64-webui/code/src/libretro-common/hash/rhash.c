@@ -431,7 +431,7 @@ static void SHA1PadMessage(SHA1Context *context)
     */
    context->Message_Block[context->Message_Block_Index++] = 0x80;
 
-   if (context->Message_Block_Index > 55)
+   if (context->Message_Block_Index > 56)
    {
       while(context->Message_Block_Index < 64)
          context->Message_Block[context->Message_Block_Index++] = 0;
@@ -457,6 +457,9 @@ static void SHA1PadMessage(SHA1Context *context)
 
 static int SHA1Result(SHA1Context *context)
 {
+   if (!context)
+      return 0;
+
    if (context->Corrupted)
       return 0;
 
@@ -473,6 +476,9 @@ static void SHA1Input(SHA1Context *context,
       const unsigned char *message_array,
       unsigned length)
 {
+   if (!context)
+      return;
+
    if (!length)
       return;
 
@@ -509,6 +515,9 @@ static void SHA1Input(SHA1Context *context,
 int sha1_calculate(const char *path, char *result)
 {
    SHA1Context sha;
+
+   if (!path || !result)
+      return -1;
    unsigned char buff[4096];
    int rv    = 1;
    RFILE *fd = filestream_open(path,

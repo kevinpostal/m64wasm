@@ -43,16 +43,13 @@ ALIGNED i16 cf_vce[N]; /* $vce:  vector compare extension register */
 
 VECTOR_OPERATION res_V(v16 vs, v16 vt)
 {
-    vt = vs; /* unused */
+    (void)vs;
+    (void)vt;
     message("C2\nRESERVED"); /* uncertain how to handle reserved, untested */
 #ifdef ARCH_MIN_SSE2
-    vs = _mm_setzero_si128();
-    return (vt = vs); /* -Wunused-but-set-parameter */
+    return _mm_setzero_si128();
 #else
     vector_wipe(V_result);
-    if (vt == vs)
-        return; /* -Wunused-but-set-parameter */
-    return;
 #endif
 }
 VECTOR_OPERATION res_M(v16 vs, v16 vt)

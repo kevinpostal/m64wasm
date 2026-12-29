@@ -1,9 +1,7 @@
-name: Unit coverage
+name: Repository-wide coverage
 
 on:
-  pull_request:
-  push:
-    branches: [main, test/full-unit-coverage]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -39,17 +37,27 @@ jobs:
         with:
           node-version: '24.24.0'
       - if: matrix.lane == 'web'
-        run: npm ci --prefix tools/coverage
+        run: |
+          npm ci --prefix tools/coverage
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 2 https://codeload.github.com/emscripten-core/emsdk/tar.gz/refs/tags/3.1.74 -o emsdk.tgz
+          echo '4f4ba50bd09e2fa5eebbfa12d0626cb7f875174ffda88b6484a1277769a07189  emsdk.tgz' | sha256sum -c -
+          tar -xzf emsdk.tgz
+          cd emsdk-3.1.74
+          ./emsdk install 3.1.74
+          ./emsdk activate 3.1.74
+          echo "$PWD/upstream/emscripten" >> "$GITHUB_PATH"
       - if: matrix.lane == 'native'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-18 llvm-18 libclang-rt-18-dev
+          sudo apt-get install -y clang-18 llvm-18 libclang-rt-18-dev gcc-multilib
           clang-18 --version | grep -F 'version 18.1.3'
           python3 -m pip install cmake==3.31.6 ninja==1.13.0
+          PYTHONPATH=tools/coverage python3 -m unittest discover -s m64-webui/test/native
       - if: matrix.lane == 'isa'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-18 llvm-18
+          sudo apt-get install -y clang-18 llvm-18 gcc-multilib
           python3 -m pip install --require-hashes -r m64-webui/test/isa/requirements.txt
           curl -fsSLo "$RUNNER_TEMP/nasm.tar.xz" https://www.nasm.us/pub/nasm/releasebuilds/3.02/nasm-3.02.tar.xz
           echo "87336eba53b4acfe917424ab5d500d2b0054d9f5148d35c2273ccf2cfb712f0d  $RUNNER_TEMP/nasm.tar.xz" | sha256sum -c -
@@ -106,6 +114,16 @@ jobs:
               fi
             done
           done
+          build=$(mktemp -d)
+          cmake -G Ninja -S m64-webui/test/native -B "$build" -DCMAKE_C_COMPILER=clang-18 \
+            -DSANITIZE=ON -DTEST_SSE2=ON
+          cmake --build "$build" --target float_to_s16_test s16_to_float_test
+          ctest --test-dir "$build" --output-on-failure -R '^(float_to_s16|s16_to_float)$' --no-tests=error
+          build=$(mktemp -d)
+          cmake -G Ninja -S m64-webui/test/native -B "$build" -DCMAKE_C_COMPILER=clang-18 \
+            -DSANITIZE=ON -DCMAKE_C_FLAGS="-m32 -march=i686"
+          cmake --build "$build" --target memalign_test
+          ctest --test-dir "$build" --output-on-failure -R '^memalign$' --no-tests=error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:

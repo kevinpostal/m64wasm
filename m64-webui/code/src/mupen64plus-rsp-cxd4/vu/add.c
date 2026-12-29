@@ -140,41 +140,18 @@ INLINE static void clr_bi(pi16 VD, pi16 VS, pi16 VT)
     return;
 }
 
-/*
- * -1:  VT *= -1, because VS < 0 // VT ^= -2 if even, or ^= -1, += 1
- *  0:  VT *=  0, because VS = 0 // VT ^= VT
- * +1:  VT *= +1, because VS > 0 // VT ^=  0
- *      VT ^= -1, "negate" -32768 as ~+32767 (corner case hack for N64 SP)
- */
 INLINE static void do_abs(pi16 VD, pi16 VS, pi16 VT)
 {
-    i16 neg[N], pos[N];
-    i16 nez[N], cch[N]; /* corner case hack -- abs(-32768) == +32767 */
-    ALIGNED i16 res[N];
-    register int i;
-
-    vector_copy(res, VT);
-    for (i = 0; i < N; i++)
-        cch[i]  = (res[i] == -32768);
+    int i;
 
     for (i = 0; i < N; i++)
-        neg[i]  = (VS[i] <  0x0000);
-    for (i = 0; i < N; i++)
-        pos[i]  = (VS[i] >  0x0000);
-    vector_wipe(nez);
-
-    for (i = 0; i < N; i++)
-        nez[i] -= neg[i];
-    for (i = 0; i < N; i++)
-        nez[i] += pos[i];
-
-    for (i = 0; i < N; i++)
-        res[i] *= nez[i];
-    for (i = 0; i < N; i++)
-        res[i] -= cch[i];
-    vector_copy(VACC_L, res);
-    vector_copy(VD, VACC_L);
-    return;
+    {
+        const i32 sign = (VS[i] > 0) - (VS[i] < 0);
+        const i32 value = sign * VT[i];
+        /* Negating -32768 wraps in ACC_LO but saturates only in VD. */
+        VACC_L[i] = value == 32768 ? -32768 : value;
+        VD[i] = value == 32768 ? 32767 : value;
+    }
 }
 
 INLINE static void set_co(pi16 VD, pi16 VS, pi16 VT)

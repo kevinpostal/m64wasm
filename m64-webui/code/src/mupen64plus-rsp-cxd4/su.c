@@ -14,6 +14,7 @@
 \******************************************************************************/
 
 #include "su.h"
+#include <string.h>
 
 /*
  * including modular interface structure to access configuration settings...
@@ -229,10 +230,9 @@ void SP_DMA_READ(void)
         do {
             offC = (count*length + *CR[0x0] + i) & 0x00001FF8ul;
             offD = (count*skip + *CR[0x1] + i) & 0x00FFFFF8ul;
-            *(pi64)(DMEM + offC) =
-                *(pi64)(DRAM + offD)
-              & (offD & ~MAX_DRAM_DMA_ADDR ? 0 : ~0) /* 0 if (addr > limit) */
-            ;
+            /* The DMA address bus is wider than installed RDRAM. */
+            *(pi64)(DMEM + offC) = offD <= MAX_DRAM_DMA_ADDR
+                ? *(pi64)(DRAM + offD) : 0;
             i += 0x008;
         } while (i < length);
     } while (count);
@@ -268,7 +268,8 @@ void SP_DMA_WRITE(void)
         do {
             offC = (count*length + *CR[0x0] + i) & 0x00001FF8ul;
             offD = (count*skip + *CR[0x1] + i) & 0x00FFFFF8ul;
-            *(pi64)(DRAM + offD) = *(pi64)(DMEM + offC);
+            if (offD <= MAX_DRAM_DMA_ADDR)
+                *(pi64)(DRAM + offD) = *(pi64)(DMEM + offC);
             i += 0x000008;
         } while (i < length);
     } while (count);
@@ -584,7 +585,7 @@ void LSV(unsigned vt, unsigned element, signed offset, unsigned base)
         return;
     }
     correction = (correction - 1) * HES(0x000);
-    VR_S(vt, e) = *(pi16)(DMEM + addr - correction);
+    memcpy(&VR_S(vt, e), DMEM + addr - correction, sizeof(i16));
     return;
 }
 void LLV(unsigned vt, unsigned element, signed offset, unsigned base)
@@ -633,10 +634,10 @@ void LDV(unsigned vt, unsigned element, signed offset, unsigned base)
         VR_S(vt, e+0x6) = *(pi16)(DMEM + addr + HES(0x006));
         break;
     case 01: /* standard ABI ucodes (unlike e.g. MusyX w/ even addresses) */
-        VR_S(vt, e+0x0) = *(pi16)(DMEM + addr + 0x000);
+        memcpy(&VR_S(vt, e+0x0), DMEM + addr, sizeof(i16));
         VR_A(vt, e+0x2) = DMEM[addr + 0x002 - BES(0x000)];
         VR_U(vt, e+0x3) = DMEM[addr + 0x003 + BES(0x000)];
-        VR_S(vt, e+0x4) = *(pi16)(DMEM + addr + 0x004);
+        memcpy(&VR_S(vt, e+0x4), DMEM + addr + 0x004, sizeof(i16));
         VR_A(vt, e+0x6) = DMEM[addr + 0x006 - BES(0x000)];
         addr += 0x007 + BES(00);
         addr &= 0x00000FFF;
@@ -653,12 +654,12 @@ void LDV(unsigned vt, unsigned element, signed offset, unsigned base)
     case 03: /* standard ABI ucodes (unlike e.g. MusyX w/ even addresses) */
         VR_A(vt, e+0x0) = DMEM[addr + 0x000 - BES(0x000)];
         VR_U(vt, e+0x1) = DMEM[addr + 0x001 + BES(0x000)];
-        VR_S(vt, e+0x2) = *(pi16)(DMEM + addr + 0x002);
+        memcpy(&VR_S(vt, e+0x2), DMEM + addr + 0x002, sizeof(i16));
         VR_A(vt, e+0x4) = DMEM[addr + 0x004 - BES(0x000)];
         addr += 0x005 + BES(00);
         addr &= 0x00000FFF;
         VR_U(vt, e+0x5) = DMEM[addr];
-        VR_S(vt, e+0x6) = *(pi16)(DMEM + addr + 0x001 - BES(0x000));
+        memcpy(&VR_S(vt, e+0x6), DMEM + addr + 0x001 - BES(0x000), sizeof(i16));
         break;
     case 04:
         VR_S(vt, e+0x0) = *(pi16)(DMEM + addr + HES(0x000));
@@ -669,12 +670,12 @@ void LDV(unsigned vt, unsigned element, signed offset, unsigned base)
         VR_S(vt, e+0x6) = *(pi16)(DMEM + addr + HES(0x002));
         break;
     case 05: /* standard ABI ucodes (unlike e.g. MusyX w/ even addresses) */
-        VR_S(vt, e+0x0) = *(pi16)(DMEM + addr + 0x000);
+        memcpy(&VR_S(vt, e+0x0), DMEM + addr, sizeof(i16));
         VR_A(vt, e+0x2) = DMEM[addr + 0x002 - BES(0x000)];
         addr += 0x003;
         addr &= 0x00000FFF;
         VR_U(vt, e+0x3) = DMEM[addr + BES(0x000)];
-        VR_S(vt, e+0x4) = *(pi16)(DMEM + addr + 0x001);
+        memcpy(&VR_S(vt, e+0x4), DMEM + addr + 0x001, sizeof(i16));
         VR_A(vt, e+0x6) = DMEM[addr + BES(0x003)];
         VR_U(vt, e+0x7) = DMEM[addr + BES(0x004)];
         break;
@@ -686,15 +687,15 @@ void LDV(unsigned vt, unsigned element, signed offset, unsigned base)
         VR_S(vt, e+0x4) = *(pi16)(DMEM + addr + HES(0x002));
         VR_S(vt, e+0x6) = *(pi16)(DMEM + addr + HES(0x004));
         break;
-    case 07: /* standard ABI ucodes (unlike e.g. MusyX w/ even addresses) */
+    default: /* 07: standard ABI ucodes (unlike e.g. MusyX w/ even addresses) */
         VR_A(vt, e+0x0) = DMEM[addr - BES(0x000)];
         addr += 0x001;
         addr &= 0x00000FFF;
         VR_U(vt, e+0x1) = DMEM[addr + BES(0x000)];
-        VR_S(vt, e+0x2) = *(pi16)(DMEM + addr + 0x001);
+        memcpy(&VR_S(vt, e+0x2), DMEM + addr + 0x001, sizeof(i16));
         VR_A(vt, e+0x4) = DMEM[addr + BES(0x003)];
         VR_U(vt, e+0x5) = DMEM[addr + BES(0x004)];
-        VR_S(vt, e+0x6) = *(pi16)(DMEM + addr + 0x005);
+        memcpy(&VR_S(vt, e+0x6), DMEM + addr + 0x005, sizeof(i16));
         break;
     }
     return;
@@ -767,10 +768,10 @@ void SDV(unsigned vt, unsigned element, signed offset, unsigned base)
         *(pi16)(DMEM + addr + HES(0x006)) = VR_S(vt, e+0x6);
         break;
     case 01: /* "Tetrisphere" audio ucode */
-        *(pi16)(DMEM + addr + 0x000) = VR_S(vt, e+0x0);
+        memcpy(DMEM + addr, &VR_S(vt, e+0x0), sizeof(i16));
         DMEM[addr + 0x002 - BES(0x000)] = VR_A(vt, e+0x2);
         DMEM[addr + 0x003 + BES(0x000)] = VR_U(vt, e+0x3);
-        *(pi16)(DMEM + addr + 0x004) = VR_S(vt, e+0x4);
+        memcpy(DMEM + addr + 0x004, &VR_S(vt, e+0x4), sizeof(i16));
         DMEM[addr + 0x006 - BES(0x000)] = VR_A(vt, e+0x6);
         addr += 0x007 + BES(0x000);
         addr &= 0x00000FFF;
@@ -787,12 +788,12 @@ void SDV(unsigned vt, unsigned element, signed offset, unsigned base)
     case 03: /* "Tetrisphere" audio ucode */
         DMEM[addr + 0x000 - BES(0x000)] = VR_A(vt, e+0x0);
         DMEM[addr + 0x001 + BES(0x000)] = VR_U(vt, e+0x1);
-        *(pi16)(DMEM + addr + 0x002) = VR_S(vt, e+0x2);
+        memcpy(DMEM + addr + 0x002, &VR_S(vt, e+0x2), sizeof(i16));
         DMEM[addr + 0x004 - BES(0x000)] = VR_A(vt, e+0x4);
         addr += 0x005 + BES(0x000);
         addr &= 0x00000FFF;
         DMEM[addr] = VR_U(vt, e+0x5);
-        *(pi16)(DMEM + addr + 0x001 - BES(0x000)) = VR_S(vt, 0x6);
+        memcpy(DMEM + addr + 0x001 - BES(0x000), &VR_S(vt, 0x6), sizeof(i16));
         break;
     case 04:
         *(pi16)(DMEM + addr + HES(0x000)) = VR_S(vt, e+0x0);
@@ -802,11 +803,11 @@ void SDV(unsigned vt, unsigned element, signed offset, unsigned base)
         *(pi16)(DMEM + addr + HES(0x002)) = VR_S(vt, e+0x6);
         break;
     case 05: /* "Tetrisphere" audio ucode */
-        *(pi16)(DMEM + addr + 0x000) = VR_S(vt, e+0x0);
+        memcpy(DMEM + addr, &VR_S(vt, e+0x0), sizeof(i16));
         DMEM[addr + 0x002 - BES(0x000)] = VR_A(vt, e+0x2);
         addr = (addr + 0x003) & 0x00000FFF;
         DMEM[addr + BES(0x000)] = VR_U(vt, e+0x3);
-        *(pi16)(DMEM + addr + 0x001) = VR_S(vt, e+0x4);
+        memcpy(DMEM + addr + 0x001, &VR_S(vt, e+0x4), sizeof(i16));
         DMEM[addr + BES(0x003)] = VR_A(vt, e+0x6);
         DMEM[addr + BES(0x004)] = VR_U(vt, e+0x7);
         break;
@@ -817,14 +818,14 @@ void SDV(unsigned vt, unsigned element, signed offset, unsigned base)
         *(pi16)(DMEM + addr + HES(0x002)) = VR_S(vt, e+0x4);
         *(pi16)(DMEM + addr + HES(0x004)) = VR_S(vt, e+0x6);
         break;
-    case 07: /* "Tetrisphere" audio ucode */
+    default: /* 07: "Tetrisphere" audio ucode */
         DMEM[addr - BES(0x000)] = VR_A(vt, e+0x0);
         addr = (addr + 0x001) & 0x00000FFF;
         DMEM[addr + BES(0x000)] = VR_U(vt, e+0x1);
-        *(pi16)(DMEM + addr + 0x001) = VR_S(vt, e+0x2);
+        memcpy(DMEM + addr + 0x001, &VR_S(vt, e+0x2), sizeof(i16));
         DMEM[addr + BES(0x003)] = VR_A(vt, e+0x4);
         DMEM[addr + BES(0x004)] = VR_U(vt, e+0x5);
-        *(pi16)(DMEM + addr + 0x005) = VR_S(vt, e+0x6);
+        memcpy(DMEM + addr + 0x005, &VR_S(vt, e+0x6), sizeof(i16));
         break;
     }
     return;
@@ -957,7 +958,7 @@ void LPV(unsigned vt, unsigned element, signed offset, unsigned base)
         VR[vt][06] = DMEM[addr + BES(0x004)] << 8;
         VR[vt][07] = DMEM[addr + BES(0x005)] << 8;
         break;
-    case 07: /* F3DZEX 2.08J "Doubutsu no Mori" (Animal Forest) CPU CFB */
+    default: /* 07: F3DZEX 2.08J "Doubutsu no Mori" (Animal Forest) CPU CFB */
         VR[vt][00] = DMEM[addr + BES(0x007)] << 8;
         addr += 0x008;
         addr &= 0x00000FFF;
@@ -1073,7 +1074,7 @@ void LUV(unsigned vt, unsigned element, signed offset, unsigned base)
         VR[vt][06] = DMEM[addr + BES(0x004)] << 7;
         VR[vt][07] = DMEM[addr + BES(0x005)] << 7;
         break;
-    case 07: /* PKMN Puzzle League HVQM decoder */
+    default: /* 07: PKMN Puzzle League HVQM decoder */
         VR[vt][00] = DMEM[addr + BES(0x007)] << 7;
         addr += 0x008;
         addr &= 0x00000FFF;
@@ -1184,7 +1185,7 @@ void SPV(unsigned vt, unsigned element, signed offset, unsigned base)
         DMEM[addr + BES(0x004)] = (u8)(VR[vt][06] >> 8);
         DMEM[addr + BES(0x005)] = (u8)(VR[vt][07] >> 8);
         break;
-    case 07: /* F3DZEX 2.08J "Doubutsu no Mori" (Animal Forest) CPU CFB */
+    default: /* 07: F3DZEX 2.08J "Doubutsu no Mori" (Animal Forest) CPU CFB */
         DMEM[addr + BES(0x007)] = (u8)(VR[vt][00] >> 8);
         addr += 0x008;
         addr &= 0x00000FFF;
@@ -1399,7 +1400,7 @@ void LQV(unsigned vt, unsigned element, signed offset, unsigned base)
         VR_S(vt,e+0x0) = *(pi16)(DMEM + addr + HES(0x00C));
         VR_S(vt,e+0x2) = *(pi16)(DMEM + addr + HES(0x00E));
         break;
-    case 0xE/2: /* "Conker's Bad Fur Day" audio microcode by Rareware */
+    default: /* 0xE/2: "Conker's Bad Fur Day" audio microcode by Rareware */
         VR_S(vt,e+0x0) = *(pi16)(DMEM + addr + HES(0x00E));
         break;
     }
@@ -1465,7 +1466,7 @@ void LRV(unsigned vt, unsigned element, signed offset, unsigned base)
     case 0x2/2:
         VR[vt][07] = *(pi16)(DMEM + addr + HES(0x000));
         break;
-    case 0x0/2:
+    default: /* 0x0/2: aligned, no halfwords to transfer */
         break;
     }
     return;
@@ -1593,7 +1594,7 @@ void SRV(unsigned vt, unsigned element, signed offset, unsigned base)
     case 0x2/2:
         *(pi16)(DMEM + addr + HES(0x000)) = VR[vt][07];
         break;
-    case 0x0/2:
+    default: /* 0x0/2: aligned, no halfwords to transfer */
         break;
     }
     return;
@@ -1817,6 +1818,7 @@ static INLINE int REGIMM(u32 inst, u32 PC)
         break;
     default:
         res_S();
+        return 0; /* No branch target was set. */
     }
     return 1;
 }
@@ -1883,13 +1885,13 @@ static INLINE void COP2(u32 inst)
     const unsigned int e  = op & 0xF; /* With Intel, LEA offsets beat ANDing. */
 #endif
 
-    switch (op) {
 #ifdef ARCH_MIN_SSE2
-        v16 target;
+    v16 target;
 #else
-        register unsigned int i;
+    register unsigned int i;
 #endif
 
+    switch (op) {
     case 000:
         MFC2(vt, vs, vd >> 1);
         break;

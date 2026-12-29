@@ -193,7 +193,7 @@ class N64Netplay {
             .filter((report) => report && Number.isFinite(report.rtt) &&
                 Number.isFinite(report.jitter))
             .sort((left, right) => right.rtt - left.rtt);
-        if (reports.length < players.length)
+        if (!reports.length || reports.length < players.length)
             return Math.max(0, Math.min(30, base));
         const slowest = reports[0];
         const second = reports[1] || slowest;
@@ -900,8 +900,8 @@ class N64Netplay {
             this.setError('Input delay must be an integer from 0 to 30.');
             return null;
         }
-        if (!Number.isInteger(maxPlayers) ||
-            maxPlayers < 2 || maxPlayers > 4) {
+        /* The select only yields 2, 3 or 4, or '' when nothing is selected. */
+        if (!(maxPlayers >= 2 && maxPlayers <= 4)) {
             this.setError('Room size must be between 2 and 4 players.');
             return null;
         }
@@ -2000,15 +2000,16 @@ class N64Netplay {
             difference.label === 'active cheats')) {
             const requested = Array.isArray(config.cheats) ?
                 config.cheats : [];
-            for (const cheat of data.cheats || [])
+            const cheats = data.cheats ?? (data.cheats = []);
+            for (const cheat of cheats)
                 cheat.active = requested.some((entry) =>
                     entry.address === cheat.address &&
                     entry.value === cheat.value);
             for (const entry of requested) {
-                if (!(data.cheats || []).some((cheat) =>
+                if (!cheats.some((cheat) =>
                     cheat.address === entry.address &&
                     cheat.value === entry.value)) {
-                    data.cheats.push({
+                    cheats.push({
                         name: 'Netplay room cheat',
                         address: entry.address,
                         value: entry.value,
@@ -2771,8 +2772,7 @@ class N64Netplay {
             this.setError('Input delay must be an integer from 0 to 30.');
             return;
         }
-        if (!Number.isInteger(maxPlayers) ||
-            maxPlayers < 2 || maxPlayers > 4) {
+        if (!(maxPlayers >= 2 && maxPlayers <= 4)) {
             this.setError('Room size must be between 2 and 4 players.');
             return;
         }
@@ -4406,11 +4406,9 @@ class N64Netplay {
             this.setJoinCancelable(false);
         if (packet.kind === this.binaryInitialState) {
             this.loadInitialState(packet);
-        } else if (packet.kind === this.binaryStateSync ||
-                   packet.kind === this.binaryStateDelta) {
-            this.loadAuthoritativeState(packet);
         } else {
-            this.setError('Unknown binary state packet type.');
+            // parseStatePacket accepts only initial, full sync and delta.
+            this.loadAuthoritativeState(packet);
         }
     }
 

@@ -102,7 +102,8 @@ function createNetplayRelay(options = {}) {
         };
     }
 
-    function expireEmptyRooms(now = Date.now()) {
+    function expireEmptyRooms() {
+        const now = Date.now();
         for (const [roomId, room] of rooms) {
             if (room.emptySince &&
                 now - room.emptySince > emptyRoomTtlMs)
@@ -110,7 +111,8 @@ function createNetplayRelay(options = {}) {
         }
     }
 
-    function expireRomCache(now = Date.now()) {
+    function expireRomCache() {
+        const now = Date.now();
         for (const [hash, entry] of romCache) {
             if (now - entry.lastAccess > romCacheTtlMs) {
                 romCache.delete(hash);
@@ -220,14 +222,15 @@ function createNetplayRelay(options = {}) {
         let length = 0;
         let tooLarge = false;
         request.on('data', (chunk) => {
+            if (tooLarge)
+                return;
             length += chunk.length;
             if (length > maxRomBytes) {
                 tooLarge = true;
                 chunks.length = 0;
                 return;
             }
-            if (!tooLarge)
-                chunks.push(chunk);
+            chunks.push(chunk);
         });
         request.on('end', () => {
             if (tooLarge) {
@@ -622,11 +625,6 @@ function createNetplayRelay(options = {}) {
             reject(socket, 'Join-approval setting is invalid.');
             return false;
         }
-        if (message.player_name !== undefined &&
-            !validPlayerName(message.player_name)) {
-            reject(socket, 'Player name is invalid.');
-            return false;
-        }
         return true;
     }
 
@@ -908,9 +906,12 @@ function createNetplayRelay(options = {}) {
 
     function roomForSocket(socket) {
         const meta = peers.get(socket);
-        if (!meta || !meta.room)
+        if (!meta.room)
             return [meta, null];
-        return [meta, rooms.get(meta.room) || null];
+        // A CLOSING socket's slot can be reassigned before its close event.
+        // Its old metadata must not authorize messages or remove the new owner.
+        const room = rooms.get(meta.room);
+        return [meta, room && room.players.get(meta.player) === socket ? room : null];
     }
 
     function forwardJson(socket, message) {
@@ -1063,8 +1064,8 @@ function createNetplayRelay(options = {}) {
         });
 
         socket.on('close', () => {
-            const meta = peers.get(socket);
-            if (!meta || !meta.room) {
+            const [meta, room] = roomForSocket(socket);
+            if (!meta.room) {
                 for (const room of rooms.values()) {
                     for (const [requestId, pending] of room.pendingJoins) {
                         if (pending.socket === socket)
@@ -1073,7 +1074,6 @@ function createNetplayRelay(options = {}) {
                 }
                 return;
             }
-            const room = rooms.get(meta.room);
             if (!room)
                 return;
             const wasRunning = room.state === 'running';

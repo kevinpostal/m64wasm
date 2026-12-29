@@ -116,31 +116,6 @@ static const retro_resampler_t *find_resampler_driver(const char *ident)
 }
 
 /**
- * resampler_append_plugs:
- * @re                         : Resampler handle
- * @backend                    : Resampler backend that is about to be set.
- * @bw_ratio                   : Bandwidth ratio.
- *
- * Initializes resampler driver based on queried CPU features.
- *
- * Returns: true (1) if successfully initialized, otherwise false (0).
- **/
-static bool resampler_append_plugs(void **re,
-      const retro_resampler_t **backend,
-      enum resampler_quality quality,
-      double bw_ratio)
-{
-   resampler_simd_mask_t mask = (resampler_simd_mask_t)cpu_features_get();
-
-   if (*backend)
-      *re = (*backend)->init(&resampler_config, bw_ratio, quality, mask);
-
-   if (!*re)
-      return false;
-   return true;
-}
-
-/**
  * retro_resampler_realloc:
  * @re                         : Resampler handle
  * @backend                    : Resampler backend that is about to be set.
@@ -158,15 +133,15 @@ bool retro_resampler_realloc(void **re, const retro_resampler_t **backend,
    if (*re && *backend)
       (*backend)->free(*re);
 
-   *re      = NULL;
-   *backend = find_resampler_driver(ident);
-
-   if (!resampler_append_plugs(re, backend, quality, bw_ratio))
+   const retro_resampler_t *driver = find_resampler_driver(ident);
+   resampler_simd_mask_t mask = (resampler_simd_mask_t)cpu_features_get();
+   *re = driver->init(&resampler_config, bw_ratio, quality, mask);
+   if (!*re)
    {
-      if (!*re)
-         *backend = NULL;
+      *backend = NULL;
       return false;
    }
 
+   *backend = driver;
    return true;
 }

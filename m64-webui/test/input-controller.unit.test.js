@@ -60,6 +60,14 @@ test('document menus and key events without a named key do not capture an unrela
     assert.equal(input.Arrow_Up, false);
 });
 
+test('a key forwarded before DOM dispatch can press and release a gameplay button', t => {
+    const { window, input } = controls(t);
+    input.keyDown(new window.KeyboardEvent('keydown', { key: 'd' }));
+    assert.equal(input.Key_Action_A, true);
+    input.keyUp(new window.KeyboardEvent('keyup', { key: 'd' }));
+    assert.equal(input.Key_Action_A, false);
+});
+
 test('keyboard presses are independent and releases clear only the matching control', t => {
     const { key, input, logs } = controls(t);
     const bindings = {

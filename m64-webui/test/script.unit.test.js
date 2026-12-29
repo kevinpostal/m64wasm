@@ -1,8 +1,10 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const test = require('node:test');
 const vm = require('node:vm');
+const { gzipSync } = require('node:zlib');
 const { createDOM, loadScript, runHandler } = require('../../tools/coverage/web-loader.cjs');
 
 const hash = 'a'.repeat(64);
@@ -506,6 +508,153 @@ test('zip, failed asset request and unavailable runtime stop startup and clear p
     assert.equal(files.has('custom.v64'), false);
 });
 
+function escapeKey(w, target, options = {}) {
+    const event = new w.KeyboardEvent('keydown', {
+        key: 'Escape', bubbles: true, cancelable: true, ...options
+    });
+    target.dispatchEvent(event);
+    return event;
+}
+
+test('solo pause stops both frame clocks, flushes old audio and resumes at the selected volume', async t => {
+    const { app, w, document, mod, data, id, events, net } = await setup(t);
+    const pause = id('focusPause');
+    const overlay = id('focusPaused');
+    assert.equal(pause.disabled, true);
+    assert.equal(escapeKey(w, id('canvas')).defaultPrevented, false);
+
+    data.beforeEmulatorStarted = false;
+    data.disableAudioSync = false;
+    app.rom_display_name = 'Two__Words';
+    app.showEmulatorCanvas();
+    assert.equal(document.querySelector('[data-focus-title]').textContent, 'Two Words');
+    await app.initAudio();
+    app.setVolumeImmediately(75);
+    app.setRemainingAudio = mod.cwrap('neil_set_buffer_remaining');
+    mod._neilGetAudioWritePosition = () => 2;
+    mod.HEAP16.set([16384, -16384]);
+    mod._runMainLoop = () => assert.fail('audio advanced a paused game');
+    const channels = [new Float32Array(1024).fill(1), new Float32Array(1024).fill(1)];
+    const render = () => app.pcmPlayer.onaudioprocess({ outputBuffer: {
+        sampleRate: 44100, getChannelData: index => channels[index]
+    } });
+    assert.equal(pause.disabled, false);
+    pause.click();
+    assert.equal(mod.preMainLoop(), false);
+    assert.equal(overlay.hidden, false);
+    assert.equal(document.body.classList.contains('focus-paused'), true);
+    assert.equal(pause.querySelector('.focus-label').textContent, 'Resume');
+    assert.equal(pause.querySelector('.material-icons').textContent, 'play_arrow');
+    assert.deepEqual(events.slice(-2), [['gain', 0, 3], ['neil_set_buffer_remaining', 0]]);
+    render();
+    assert.ok(channels.every(samples => samples.every(n => n === 0)));
+    app.setVolumeImmediately(30);
+    assert.deepEqual(events.at(-1), ['gain', 0, 3]);
+    id('focusResume').click();
+    assert.equal(mod.preMainLoop(), true);
+    assert.equal(overlay.hidden, true);
+    assert.equal(pause.title, 'Pause');
+    assert.deepEqual(events.at(-1), ['gain', 0.3, 3]);
+    data.disableAudioSync = true;
+    mod.HEAP16.set([8192, -8192], 2);
+    mod._neilGetAudioWritePosition = () => 4;
+    render();
+    assert.deepEqual(channels.map(samples => samples[0]), [0.25, -0.25]);
+
+    pause.click();
+    net.transport = {};
+    app.syncSoloPlayback();
+    assert.equal(mod.preMainLoop(), true);
+    assert.equal(pause.disabled, true);
+    assert.match(pause.title, /unavailable during netplay/);
+    net.transport = null;
+    net.netplayEnabled = true;
+    app.syncSoloPlayback();
+    assert.equal(id('focusMobilePause').disabled, true);
+    net.netplayEnabled = false;
+    app.syncSoloPlayback();
+    assert.equal(pause.disabled, false);
+});
+
+test('only a free Escape pauses play; dialogs keep native dismissal without passing Escape to the core', async t => {
+    const { app, data, w, document, net, mod, id } = await setup(t);
+    data.beforeEmulatorStarted = false;
+    app.showEmulatorCanvas();
+    mod._neilGetAudioWritePosition = () => 0;
+    app.setRemainingAudio = mod.cwrap('neil_set_buffer_remaining');
+    const canvas = id('canvas');
+    let delivered = 0;
+    w.addEventListener('keydown', () => delivered++, true);
+    const passThrough = (target, options) => {
+        const before = delivered;
+        assert.equal(escapeKey(w, target, options).defaultPrevented, false);
+        assert.equal(delivered, before + 1);
+        assert.equal(mod.preMainLoop(), true);
+    };
+    for (const modifier of ['repeat', 'isComposing', 'ctrlKey', 'metaKey', 'altKey', 'shiftKey'])
+        passThrough(canvas, { [modifier]: true });
+    const consumed = new w.KeyboardEvent('keydown', { key: 'Escape', cancelable: true });
+    consumed.preventDefault();
+    canvas.dispatchEvent(consumed);
+    assert.equal(mod.preMainLoop(), true);
+    app.beginRomLoad();
+    passThrough(canvas);
+    app.endRomLoad();
+    app.failLoadingStatus('Download failed');
+    passThrough(canvas);
+    app.dismissLoadingStatus();
+    for (const key of ['transport', 'netplayEnabled', 'panelVisible']) {
+        net[key] = key === 'transport' ? {} : true;
+        passThrough(canvas);
+        net[key] = key === 'transport' ? null : false;
+    }
+    for (const key of ['pointerLockElement', 'fullscreenElement', 'webkitFullscreenElement']) {
+        document[key] = canvas;
+        passThrough(canvas);
+        document[key] = null;
+    }
+    passThrough(id('romselect'));
+    const editor = document.createElement('div');
+    editor.contentEditable = 'true';
+    // jsdom does not compute the read-only contenteditable property.
+    if (editor.isContentEditable === undefined)
+        Object.defineProperty(editor, 'isContentEditable', { value: true });
+    document.body.appendChild(editor);
+    passThrough(editor);
+    id('romLibrary').showModal();
+    const before = delivered;
+    assert.equal(escapeKey(w, id('romLibraryBack')).defaultPrevented, false);
+    assert.equal(delivered, before);
+    assert.equal(mod.preMainLoop(), true);
+    id('romLibrary').close();
+    assert.equal(escapeKey(w, canvas).defaultPrevented, true);
+    assert.equal(delivered, before);
+    assert.equal(mod.preMainLoop(), false);
+    assert.equal(escapeKey(w, canvas).defaultPrevented, true);
+    assert.equal(mod.preMainLoop(), true);
+});
+
+test('Escape goes to an assigned game action or a pending remap rather than pausing', async t => {
+    const { app, data, w, mod, id } = await setup(t, { storage: {
+        n64wasm_mappings_v3: JSON.stringify({ Mapping_Action_A: 'Escape' })
+    } });
+    data.beforeEmulatorStarted = false;
+    app.showEmulatorCanvas();
+    assert.equal(escapeKey(w, id('canvas')).defaultPrevented, false);
+    assert.equal(data.inputController.Key_Action_A, true);
+    assert.equal(mod.preMainLoop(), true);
+    app.showRemapModal();
+    app.restoreDefaultKeymappings();
+    app.saveRemap();
+    app.showRemapModal();
+    app.btnRemapKey(5);
+    // Dismissing the modal while waiting for a key leaves capture active.
+    w.$('#buttonsModal').modal('hide');
+    assert.equal(escapeKey(w, id('canvas')).defaultPrevented, true);
+    assert.equal(data.remappings.Mapping_Action_A, 'Escape');
+    assert.equal(mod.preMainLoop(), true);
+});
+
 test('audio output handles wraparound, starvation, mute, synchronous refill and reentry', async t => {
     const { app, data, mod } = await setup(t);
     await app.initAudio();
@@ -710,6 +859,7 @@ test('catalog prefers the newest matching URL, persists just the requested slice
     const loaded = nextCall(app, 'LoadEmulator');
     app.loadRomAndSavestate();
     assert.equal(app.loadRomFromUrl('other.v64'), false);
+    assert.equal(app.rom_name, 'game.z64');
     await loaded;
     assert.equal(selector.selectedIndex, 1);
     assert.equal(app.loadSavestateAfterBoot, true);
@@ -720,6 +870,7 @@ test('catalog prefers the newest matching URL, persists just the requested slice
     app.endRomLoad();
     const sent = nextCall(w.XMLHttpRequest.prototype, 'send');
     assert.equal(app.loadRomFromUrl('other.v64', '', '', true), true);
+    assert.equal(app.romLoadInProgress, true);
     await sent;
     const req = requests.pop();
     assert.deepEqual([req.method, req.url, req.responseType], ['GET', 'other.v64', 'arraybuffer']);
@@ -731,6 +882,30 @@ test('catalog prefers the newest matching URL, persists just the requested slice
     req.response = new w.Uint8Array([0, 9]).buffer;
     await req.onload();
     assert.deepEqual(launches.pop(), [0, 9]);
+});
+
+test('a synchronous download setup failure after a cache miss retries the same ROM and releases controls on error', async t => {
+    const { app, w, id, mod, events, requests } = await setup(t);
+    await mod.onRuntimeInitialized();
+    const attempts = [];
+    const failure = new w.DOMException('Could not initialize request', 'InvalidStateError');
+    w.XMLHttpRequest = class extends w.XMLHttpRequest {
+        open(method, url) {
+            attempts.push([method, url]);
+            if (attempts.length === 1) throw failure;
+            super.open(method, url);
+        }
+    };
+    const sent = nextCall(w.XMLHttpRequest.prototype, 'send');
+    assert.equal(app.loadRomFromUrl('retry.z64'), true);
+    await sent;
+    assert.deepEqual(attempts, [['GET', 'retry.z64'], ['GET', 'retry.z64']]);
+    assert.ok(events.some(([type, , error]) => type === 'warn' && error === failure));
+    assert.deepEqual(requests.map(req => req.url), ['retry.z64']);
+    assert.equal(id('btnPlayGame').disabled, true);
+    requests[0].onerror();
+    assert.equal(id('btnPlayGame').disabled, false);
+    assert.equal(app.romLoadInProgress, false);
 });
 
 test('HTTP errors, missing responses and transport failures release the ROM load lock for retry', async t => {
@@ -758,6 +933,9 @@ test('HTTP errors, missing responses and transport failures release the ROM load
 
 test('version two databases are upgraded and the metadata index is rebuilt without copying ROMs into it', async t => {
     const { app, id, w } = await setup(t, { async prepare(w) {
+        // fake-indexeddb clones in Node's realm. Match the browser's same-realm
+        // typed arrays when restoring a legacy Uint8Array (not an ArrayBuffer).
+        w.Uint8Array = Uint8Array;
         const request = w.indexedDB.open('N64WASMDB', 2);
         request.onupgradeneeded = () => {
             const db = request.result;
@@ -775,6 +953,9 @@ test('version two databases are upgraded and the metadata index is rebuilt witho
     const rows = await complete(db.transaction('N64WASMROMLIBRARY').objectStore('N64WASMROMLIBRARY').getAll());
     assert.deepEqual(rows.map(r => [r.hash, r.displayName, r.size, 'bytes' in r]),
         [['a', 'old.z64', 1536, false], ['b', 'Game', 1572864, false]]);
+    const old = await app.getCachedRomByHash('a');
+    assert.equal(old.bytes.byteLength, 1536);
+    assert.equal(old.fileName, 'old.z64');
     assert.equal(await app.getCachedRomByHash('b'), null);
     assert.deepEqual([...id('romLibraryList').querySelectorAll('small')].map(el => el.textContent),
         ['1.5 MiB · on this device', '2 KiB · on this device']);
@@ -878,6 +1059,160 @@ test('an unavailable database or a blocked cache never prevents fetching a catal
     assert.equal(await write, false);
 });
 
+test('a blank document with no resolvable catalog URL has no source cache key', async t => {
+    const { dom, app } = await setup(t);
+    dom.reconfigure({ url: 'about:blank' });
+    assert.equal(app.absoluteRomUrl(''), '');
+    assert.equal(await app.getCachedRomBySourceUrl(''), null);
+});
+
+// Native v1 save with a single scheduled event and a terminated event queue.
+const stateSize = 16788288 + 1024 + 0x48800;
+const romId = 'ABCDEF0123456789'.repeat(2);
+let compressedState;
+function stateFile(name) {
+    if (!compressedState) {
+        const bytes = Buffer.alloc(stateSize);
+        bytes.write('M64+SAVE\x00\x01\x00\x00' + romId);
+        bytes.writeUInt32LE(1, 16788292);
+        bytes.writeUInt32LE(0xffffffff, 16788300);
+        compressedState = gzipSync(bytes);
+    }
+    return new File([compressedState], name);
+}
+
+async function stateManager(t) {
+    const context = await setup(t);
+    const { dom, app, data, net, id, w, mod } = context;
+    Object.assign(w, { Blob, DecompressionStream, TextDecoder });
+    loadScript(dom, 'm64-webui/dist/save-state-file.js');
+    app.rom_name = 'demo.z64';
+    app.rom_display_name = 'Demo/USA';
+    data.beforeEmulatorStarted = false;
+    net.romHash = hash;
+    const buffer = 128;
+    mod.HEAPU8 = new w.Uint8Array(buffer + stateSize);
+    mod._netplay_get_state_size = () => stateSize;
+    mod._netplay_get_state_buffer = () => buffer;
+    mod._netplay_serialize_state = () => {
+        mod.HEAPU8.set(Buffer.from(romId), buffer + 12);
+        return 1;
+    };
+    const opened = nextCall(app, 'refreshManagedSaveStates');
+    app.openSaveStateManager('save');
+    await opened;
+    const picker = id('saveStateFile');
+    function choose(file) {
+        Object.defineProperty(picker, 'files', { configurable: true, value: file ? [file] : [] });
+        const done = file && nextCall(app, 'uploadManagedSaveState');
+        picker.dispatchEvent(new w.Event('change'));
+        return done;
+    }
+    return { ...context, choose, status: id('saveStateStatus'), upload: id('saveStateUpload') };
+}
+
+test('importing and downloading a state preserves the gzip file without replacing or loading a snapshot', async t => {
+    const { app, id, w, files, events, tick, choose, upload, status } = await stateManager(t);
+    const input = id('saveStateName');
+    const list = id('saveStateList');
+    const file = stateFile('Demo - First.n64wasm');
+    const original = Buffer.from(await file.arrayBuffer());
+    let prompts = 0;
+    id('saveStateFile').addEventListener('click', () => prompts++);
+    upload.click();
+    assert.equal(prompts, 1);
+    choose();
+    assert.equal(upload.disabled, false);
+    assert.match(status.textContent, /Choose a trusted/);
+    const imported = choose(file);
+    assert.equal(upload.disabled, true);
+    assert.match(status.textContent, /Checking save state/);
+    await choose(file);
+    await imported;
+    assert.equal(upload.disabled, false);
+    assert.match(status.textContent, /State added.*Select Load/);
+    assert.equal(list.querySelector('strong').textContent, 'First');
+    assert.equal(events.some(([name]) => name === 'unserialize'), false);
+    assert.equal(files.has('/savestate.gz'), false);
+
+    tick(1);
+    input.value = '  New: checkpoint  ';
+    await choose(file);
+    assert.equal(input.value, '');
+    const saved = await app.managedSaveStates(false);
+    assert.deepEqual(Array.from(saved, state => state.name), ['New: checkpoint', 'First']);
+    assert.deepEqual(Buffer.from(saved[1].bytes), original);
+    const downloads = [];
+    w.saveAs = (blob, name) => downloads.push({ blob, name });
+    list.querySelector('.btn-outline-light').click();
+    assert.equal(downloads[0].name, 'Demo_USA - New_ checkpoint.n64wasm');
+    assert.equal(downloads[0].blob.type, 'application/octet-stream');
+    assert.deepEqual(Buffer.from(await downloads[0].blob.arrayBuffer()), original);
+    const refreshed = nextCall(app, 'refreshManagedSaveStates');
+    app.openSaveStateManager('load');
+    await refreshed;
+    assert.equal(id('saveStateCreate').hidden, true);
+    assert.equal(id('saveStateManager').open, true);
+    const loaded = nextCall(app, 'loadManagedSaveState');
+    list.querySelector('.btn-primary').click();
+    await loaded;
+    assert.deepEqual(Buffer.from(files.get('/savestate.gz')), original);
+    assert.equal(events.filter(([name]) => name === 'unserialize').length, 1);
+});
+
+test('import rejects unreadable, damaged, busy and mismatched states without disturbing local saves', async t => {
+    const { app, id, w, mod, files, tick, choose, status, upload } = await stateManager(t);
+    const file = stateFile('Checkpoint.gz');
+    await choose(file);
+    tick(1);
+    const input = id('saveStateName');
+    input.value = 'Retry';
+    const unreadable = new File(['unavailable'], 'Broken.gz');
+    unreadable.arrayBuffer = async () => { throw new w.DOMException('', 'NotReadableError'); };
+    await choose(unreadable);
+    assert.equal(status.textContent, 'Could not import the save state.');
+    assert.equal(status.hasAttribute('data-error'), true);
+    await choose(new File(['not gzip'], 'Damaged.gz'));
+    assert.match(status.textContent, /Invalid or damaged/);
+    mod._netplay_serialize_state = () => 0;
+    await choose(file);
+    assert.match(status.textContent, /emulator is busy/);
+    mod._netplay_serialize_state = () => {
+        mod.HEAPU8.set(Buffer.from('F'.repeat(32)), mod._netplay_get_state_buffer() + 12);
+        return 1;
+    };
+    await choose(file);
+    assert.match(status.textContent, /different game or ROM version/);
+    assert.equal(input.value, 'Retry');
+    assert.equal(upload.disabled, false);
+    assert.equal(files.has('/savestate.gz'), false);
+    assert.deepEqual(Array.from(await app.managedSaveStates(false), state => state.name), ['Checkpoint']);
+});
+
+test('import rechecks game identity and host permission after file selection and async validation', async t => {
+    const { app, net, choose, upload, status } = await stateManager(t);
+    const file = stateFile('slot.gz');
+    const reading = choose(file);
+    net.romHash = 'b'.repeat(64);
+    await reading;
+    assert.match(status.textContent, /game changed/);
+    assert.equal(upload.disabled, false);
+    net.transport = {};
+    net.role = 'guest';
+    await choose(file);
+    assert.match(status.textContent, /Only the host/);
+    assert.equal(upload.disabled, true);
+    net.role = 'host';
+    await app.refreshManagedSaveStates();
+    assert.equal(upload.disabled, false);
+    const pending = choose(file);
+    app.beginRomLoad();
+    await pending;
+    assert.match(status.textContent, /game changed/);
+    assert.equal(upload.disabled, true);
+    assert.equal((await app.managedSaveStates(true)).length, 0);
+});
+
 test('the state manager isolates typing, saves a snapshot under a bounded name, and confirms deletion', async t => {
     const { app, data, id, w, tick, files, events, document, messages } = await setup(t);
     const input = id('saveStateName');
@@ -938,7 +1273,7 @@ test('the state manager isolates typing, saves a snapshot under a bounded name, 
 });
 
 test('managed state loading rejects unrelated data, guest commands, emulator and room failures', async t => {
-    const { app, data, id, net, files, mod, messages } = await setup(t);
+    const { app, data, id, net, files, mod, messages, w } = await setup(t);
     const db = await app.openRomDatabase();
     await put(db, 'N64WASMSTATES', [1], 'raw');
     await put(db, 'N64WASMSTATES', { kind: 'savestate' }, 'missing');
@@ -987,6 +1322,12 @@ test('managed state loading rejects unrelated data, guest commands, emulator and
     load.click();
     await assert.rejects(failed, /emulator could not load/);
     assert.match(messages.at(-1)[1], /emulator could not load/);
+    // MEMFS errors may have an errno but no printable message.
+    w.FS.writeFile = () => { throw Object.assign(new Error(), { code: 'ENOSPC' }); };
+    const noSpace = nextCall(app, 'loadManagedSaveState');
+    load.click();
+    await assert.rejects(noSpace, { code: 'ENOSPC' });
+    assert.deepEqual(messages.at(-1), ['error', 'Could not load that state']);
 });
 
 test('startup save requires its cached ROM and applies once only after the emulator reports ready', async t => {
@@ -1074,6 +1415,15 @@ test('rejecting an unsupported replacement preserves the running game identity',
     assert.equal(app.rom_display_name, 'Original');
 });
 
+test('legacy save handlers tolerate IndexedDB being disabled', async t => {
+    const { app, w, data, messages } = await setup(t);
+    w.indexedDB = undefined;
+    app.findInDatabase();
+    app.saveToDatabase(new w.Uint8Array([1]));
+    assert.equal(data.noLocalSave, true);
+    assert.deepEqual(messages, [['error', 'Could not save state']]);
+});
+
 test('legacy saves use ROM-specific keys and SRAM writes wait for the core notification', async t => {
     const { app, mod, data, w, tick, files, messages } = await setup(t);
     app.rom_name = 'rom.v64';
@@ -1090,11 +1440,12 @@ test('legacy saves use ROM-specific keys and SRAM writes wait for the core notif
     const toasts = [];
     app.showToast = text => toasts.push(text);
     app.saveStateLocal();
-    assert.equal(data.noLocalSave, false);
+    assert.equal(data.noLocalSave, true);
     files.set('/savestate.gz', new w.Uint8Array([0, 255]));
     const saved = nextCall(app, 'showToast');
     app.SaveStateEvent();
     await saved;
+    assert.equal(data.noLocalSave, false);
     assert.deepEqual([...await get('rom.v64')], [0, 255]);
     assert.deepEqual(messages.at(-1), ['info', 'State Saved']);
     assert.deepEqual(toasts, ['State Saved']);
@@ -1118,6 +1469,104 @@ test('legacy saves use ROM-specific keys and SRAM writes wait for the core notif
     await complete(connection.transaction('N64WASMSTATES', 'readwrite'));
     connection.close();
     assert.equal(data.noLocalSave, false);
+});
+
+for (const failure of ['missing', 'denied getter', 'denied open']) {
+    test(`IndexedDB ${failure}: local saves stay unavailable until storage recovers`, async t => {
+        let factory;
+        const { app, data, w, files, messages, events, id } = await setup(t, { prepare(w) {
+            factory = w.indexedDB;
+            const denied = () => { throw new w.DOMException('Access denied', 'SecurityError'); };
+            if (failure === 'missing') {
+                w.indexedDB = undefined;
+            } else if (failure === 'denied getter') {
+                Object.defineProperty(w, 'indexedDB', { configurable: true, get: denied });
+            } else {
+                w.indexedDB = { open: denied };
+            }
+        } });
+        assert.equal(id('romLibraryStatus').textContent, 'Storage unavailable');
+        await assert.rejects(app.openRomDatabase(), failure === 'missing' ?
+            /unavailable/ : { name: 'SecurityError' });
+
+        app.rom_name = 'failed.z64';
+        const previous = new w.Uint8Array([0, 255]);
+        files.set('/game.savememory', previous);
+        files.set('/savestate.gz', new w.Uint8Array([4, 5]));
+        const toasts = [];
+        app.showToast = text => toasts.push(text);
+        app.findInDatabase();
+        app.saveStateLocal();
+        app.SaveStateEvent();
+        app.loadStateLocal();
+        assert.equal(await app.SaveSram(), false);
+        await assert.rejects(app.LoadSram());
+        assert.equal(files.get('/game.savememory'), previous);
+        assert.equal(data.noLocalSave, true);
+        assert.deepEqual(messages, [['error', 'Could not save state'], ['error', 'error loading from db']]);
+        assert.deepEqual(toasts, []);
+        assert.ok(!events.some(([kind]) => kind === 'unserialize'));
+
+        Object.defineProperty(w, 'indexedDB', { configurable: true, value: factory });
+        const db = await app.openRomDatabase();
+        t.after(() => db.close());
+        await app.refreshRomLibrary();
+        assert.equal(id('romLibraryStatus').textContent, 'Ready for your ROMs');
+    });
+}
+
+test('a pending legacy save belongs to its original game and never enables loading for the next ROM', async t => {
+    const { app, data, w } = await setup(t);
+    const db = await app.openRomDatabase();
+    app.rom_name = 'first.z64';
+    const saved = Promise.withResolvers();
+    app.showToast = saved.resolve;
+    app.saveToDatabase(new w.Uint8Array([7, 8]));
+    app.rom_name = 'second.z64';
+    await saved.promise;
+    assert.equal(data.noLocalSave, true);
+    const get = key => complete(db.transaction('N64WASMSTATES').objectStore('N64WASMSTATES').get(key));
+    assert.deepEqual([...await get('first.z64')], [7, 8]);
+    assert.equal(await get('second.z64'), undefined);
+});
+
+test('a legacy save aborted after put succeeds never enables loading or reports success', async t => {
+    const { app, data, w, messages, files } = await setup(t);
+    const db = await app.openRomDatabase();
+    const open = w.indexedDB.open.bind(w.indexedDB);
+    w.indexedDB.open = (...args) => {
+        const request = open(...args);
+        request.addEventListener('success', () => {
+            const connection = request.result;
+            t.after(() => connection.close());
+            const transaction = connection.transaction.bind(connection);
+            connection.transaction = (...params) => {
+                const tx = transaction(...params);
+                const store = tx.objectStore('N64WASMSTATES');
+                const put = store.put.bind(store);
+                store.put = (...args) => {
+                    const write = put(...args);
+                    write.addEventListener('success', () => tx.abort());
+                    return write;
+                };
+                return tx;
+            };
+        });
+        return request;
+    };
+    app.rom_name = 'abort.z64';
+    const toasts = [];
+    app.showToast = text => toasts.push(text);
+    files.set('/savestate.gz', new w.Uint8Array([0, 255]));
+    const failed = nextCall(w.toastr, 'error');
+    app.saveStateLocal();
+    app.SaveStateEvent();
+    await failed;
+    assert.equal(data.noLocalSave, true);
+    assert.deepEqual(messages, [['error', 'Could not save state']]);
+    assert.deepEqual(toasts, []);
+    const store = db.transaction('N64WASMSTATES').objectStore('N64WASMSTATES');
+    assert.equal(await complete(store.get(app.rom_name)), undefined);
 });
 
 test('a synchronous cursor failure leaves legacy local saves unavailable', async t => {
@@ -1166,7 +1615,7 @@ test('database deletion invalidates the cached connection without reporting a ca
 });
 
 test('database open failures resolve SRAM writes as failed, reject reads and notify legacy state users', async t => {
-    const { app, w, files, messages } = await setup(t);
+    const { app, w, files, messages, data } = await setup(t);
     files.set('/game.savememory', new w.Uint8Array([1]));
     w.indexedDB = {
         open() {
@@ -1182,10 +1631,15 @@ test('database open failures resolve SRAM writes as failed, reject reads and not
     };
     assert.equal(await app.SaveSram(), false);
     await assert.rejects(app.LoadSram());
+    app.findInDatabase();
+    app.saveToDatabase([1]);
     app.loadStateLocal();
     app.clearDatabase();
     await Promise.resolve();
-    assert.deepEqual(messages.slice(-2), [['error', 'error loading from db'], ['error', 'Error deleting database']]);
+    assert.equal(data.noLocalSave, true);
+    assert.deepEqual(messages, [
+        ['error', 'Could not save state'], ['error', 'error loading from db'], ['error', 'Error deleting database']
+    ]);
 });
 
 test('Docker authentication filters save types, orders newest first, and forgets rejected credentials', async t => {
@@ -1322,7 +1776,7 @@ test('canvas zoom is bounded, fullscreen uses the available API, and pointer cap
 });
 
 test('mobile setup moves the game canvas and reopens the hidden menu on touch', async t => {
-    const { app, w, id, files } = await setup(t, { prepare(w) {
+    const { app, w, id, files, data, mod } = await setup(t, { prepare(w) {
         Object.defineProperty(w.navigator, 'userAgent', { configurable: true, value: 'iPhone OS 17_1 like Mac OS X' });
     } });
     assert.equal(app.iosVersion, 17);
@@ -1338,6 +1792,17 @@ test('mobile setup moves the game canvas and reopens the hidden menu on touch', 
     assert.equal(id('mobileButtons').style.display, 'none');
     id('menuDiv').dispatchEvent(new w.Event('touchstart'));
     assert.equal(id('mobileButtons').style.display, 'block');
+    data.beforeEmulatorStarted = false;
+    app.showEmulatorCanvas();
+    mod._neilGetAudioWritePosition = () => 0;
+    app.setRemainingAudio = mod.cwrap('neil_set_buffer_remaining');
+    app.hideMobileMenu();
+    assert.equal(escapeKey(w, id('canvas')).defaultPrevented, true);
+    assert.equal(id('mobileButtons').style.display, 'block');
+    assert.equal(id('focusMobilePause').title, 'Resume');
+    id('focusMobilePause').click();
+    assert.equal(id('mobileButtons').style.display, 'none');
+    assert.equal(mod.preMainLoop(), true);
     Object.defineProperty(w.navigator, 'userAgent', { value: 'iPad' });
     w.innerWidth = 480;
     app.detectMobile();
@@ -1676,4 +2141,194 @@ test('cache entries with no available name or metadata retain their bytes and di
     await sent;
     assert.equal(app.rom_name, '');
     assert.equal(app.romSource, 'catalog');
+});
+
+test('without netplay the ROM loading lifecycle completes locally and the generated wasm end-of-frame callback is a no-op', async t => {
+    const { dom, app, id, events, messages } = await setup(t);
+    app.netplay = null;
+    assert.equal(app.beginRomLoad('Reading solo.z64'), true);
+    assert.equal(id('romLoadingTitle').textContent, 'Starting game');
+    assert.equal(id('btnPlayGame').disabled, true);
+    app.updateGameBootProgress('Checking', 40, 'verify');
+    assert.equal(id('romLoadingMessage').textContent, 'Checking');
+    assert.equal(id('romLoadingDetail').textContent, 'verify');
+    assert.equal(id('romLoadingPercent').textContent, '40%');
+    assert.equal(id('romLoadingProgress').getAttribute('aria-valuenow'), '40');
+    assert.equal(events.some(([name]) => name === 'watchdog'), false);
+    app.endRomLoad();
+    assert.equal(app.romLoadInProgress, false);
+    assert.equal(id('romLoadingOverlay').hidden, true);
+    app.failRomLoad('Broken ROM');
+    assert.equal(app.rivetsData.lblError, 'Broken ROM');
+    assert.deepEqual(messages.at(-1), ['error', 'Broken ROM']);
+    assert.equal(id('romLoadingOverlay').dataset.state, 'error');
+    assert.equal(events.some(([name]) => name === 'cancel'), false);
+    let picks = 0;
+    id('file-upload').onclick = () => picks++;
+    app.requestRomLoad();
+    assert.equal(picks, 1);
+    assert.equal(messages.some(([, text]) => /Only the room host/.test(text)), false);
+    // Production caller: end-of-frame EM_ASM in code/mymain.cpp emits
+    // myApp.localCallback(); dist/n64wasm.js ships it as the ASM_CONSTS
+    // entry function(){myApp.localCallback()}. Loading the whole glue
+    // aborts this realm (no wasm fetch), so evaluate that exact
+    // generated function in the DOM VM and invoke it with no arguments.
+    const glue = fs.readFileSync('m64-webui/dist/n64wasm.js', 'utf8');
+    const generated = glue.match(/function\(\)\{myApp\.localCallback\(\)\}/g);
+    assert.deepEqual(generated, ['function(){myApp.localCallback()}']);
+    const localCallback = vm.runInContext(`(${generated[0]})`, dom.getInternalVMContext());
+    assert.equal(typeof localCallback, 'function');
+    assert.equal(localCallback(), undefined);
+    assert.equal(app.romLoadInProgress, false);
+    assert.equal(app.rivetsData.lblError, 'Broken ROM');
+});
+
+test('without netplay an uploaded ROM starts the local emulator instead of a room change', async t => {
+    const { app, w, events } = await setup(t);
+    const pending = readers(w);
+    const launches = [];
+    app.LoadEmulator = bytes => launches.push([...bytes]);
+    app.netplay = null;
+    const target = { files: [{ name: 'solo.n64' }], value: 'picked' };
+    app.uploadRom({ currentTarget: target });
+    assert.equal(target.value, '');
+    const reader = pending.shift();
+    reader.result = new w.Uint8Array([7, 8]).buffer;
+    reader.onload();
+    assert.deepEqual(launches, [[7, 8]]);
+    assert.equal(app.rom_name, 'solo.n64');
+    assert.equal(events.some(([name]) => name === 'room'), false);
+});
+
+test('without netplay a stored state renders an enabled Load button and loads locally, with a fallback toast for a falsy load error', async t => {
+    const { app, data, id, w, files, mod, messages, events } = await setup(t);
+    app.netplay = null;
+    app.rom_name = 'game.z64';
+    assert.equal(app.saveStateRomKey(), 'game.z64');
+    app.rom_name = '';
+    assert.equal(app.saveStateRomKey(), 'unknown-rom');
+    app.rom_name = 'game.z64';
+    data.beforeEmulatorStarted = true;
+    await app.storeManagedSaveState([1, 2], 'slot');
+    const [state] = await app.managedSaveStates(true);
+    assert.equal(state.name, 'slot');
+    assert.equal(state.romKey, 'game.z64');
+    assert.equal(state.romHash, '');
+    const load = id('saveStateList').querySelector('.btn-primary');
+    assert.equal(load.disabled, false);
+    assert.equal(load.title, '');
+    data.beforeEmulatorStarted = false;
+    const writeFile = w.FS.writeFile;
+    w.FS.writeFile = () => { throw null; };
+    const failed = nextCall(app, 'loadManagedSaveState');
+    load.click();
+    await assert.rejects(failed, error => error === null);
+    assert.deepEqual(messages.at(-1), ['error', 'Could not load that state']);
+    assert.ok(events.some(([kind, text]) => kind === 'error' && text === 'Could not load save state'));
+    w.FS.writeFile = writeFile;
+    await app.loadManagedSaveState(state.key);
+    assert.deepEqual([...files.get('/savestate.gz')], [1, 2]);
+    assert.equal(events.filter(([name]) => name === 'unserialize').length, 1);
+    assert.deepEqual(messages.at(-1), ['info', 'State loaded']);
+});
+
+test('a pending startup state without a name loads under the default label', async t => {
+    const { app, w, files, messages } = await setup(t);
+    app.pendingManagedState = { bytes: new w.Uint8Array([3]), name: '' };
+    app.applyPendingManagedState();
+    assert.equal(app.pendingManagedState, null);
+    assert.deepEqual([...files.get('/savestate.gz')], [3]);
+    assert.deepEqual(messages.at(-1), ['info', 'Save state loaded']);
+});
+
+test('replacing the ROM reports the emulator-ready detail when netplay ends during the switch', async t => {
+    const { app, data, id, mod } = await setup(t);
+    data.beforeEmulatorStarted = false;
+    app.rom_name = 'next.z64';
+    mod._neil_load_rom = () => 1;
+    const show = app.showEmulatorCanvas.bind(app);
+    let shown = 0;
+    app.showEmulatorCanvas = () => { show(); shown++; app.netplay = null; };
+    assert.equal(await app.LoadEmulator(new Uint8Array([5])), true);
+    assert.equal(shown, 1);
+    assert.equal(app.netplay, null);
+    assert.equal(id('canvasDiv').style.display, 'block');
+    assert.equal(id('romLoadingDetail').textContent, 'The emulator is ready.');
+    assert.equal(app.romLoadInProgress, false);
+    assert.equal(id('romLoadingOverlay').hidden, true);
+});
+
+test('without netplay ROM caching is skipped, the library is not host-gated, and a cached ROM loads locally', async t => {
+    const { app, data, id, w, net } = await setup(t);
+    const db = await app.openRomDatabase();
+    await put(db, 'N64WASMROMS', { hash: '', fileName: 'blank.z64', bytes: new w.Uint8Array([1]) });
+    const backfilled = await app.listCachedRoms();
+    assert.equal(backfilled[0].hash, '');
+    assert.equal(backfilled[0].fileName, 'blank.z64');
+    assert.equal(backfilled[0].displayName, 'blank.z64');
+    net.romHash = hash;
+    app.rom_name = 'game.z64';
+    app.rom_display_name = 'Local';
+    assert.equal(await app.cacheCurrentRom([4, 3]), true);
+    app.netplay = null;
+    assert.equal(await app.cacheCurrentRom([9]), false);
+    data.moduleInitializing = false;
+    await app.refreshRomLibrary();
+    assert.equal(id('romLibraryStatus').textContent, '2 saved');
+    const button = id('romLibraryList').querySelector(`button[data-cached-rom-hash="${hash}"]`);
+    assert.equal(button.disabled, false);
+    assert.equal(button.title, 'Load Local from this device');
+    const launches = [];
+    app.LoadEmulator = bytes => launches.push([...bytes]);
+    await app.loadCachedRom(hash);
+    assert.deepEqual(launches, [[4, 3]]);
+    assert.equal(app.romSource, 'browser-cache');
+    assert.equal(app.rom_name, 'game.z64');
+});
+
+test('an IndexedDB open error without an error object falls back to a storage message, and a null getAll result resolves as an empty library', async t => {
+    const { app, w } = await setup(t);
+    let openRequest;
+    w.indexedDB = { open() { openRequest = {}; return openRequest; } };
+    app.romDbPromise = null;
+    const opening = app.openRomDatabase();
+    openRequest.error = null;
+    openRequest.onerror();
+    await assert.rejects(opening, /Could not open browser storage/);
+    assert.equal(app.romDbPromise, null);
+    const getAllRequest = {}, cursorRequest = {};
+    const fakeDb = {
+        transaction() {
+            return { objectStore: () => ({ getAll: () => getAllRequest, openCursor: () => cursorRequest }) };
+        }
+    };
+    w.indexedDB = { open() { openRequest = {}; return openRequest; } };
+    const listing = app.listCachedRoms();
+    openRequest.result = fakeDb;
+    openRequest.onsuccess({ target: { result: fakeDb } });
+    const flush = async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); };
+    await flush();
+    getAllRequest.result = null;
+    getAllRequest.onsuccess();
+    await flush();
+    cursorRequest.result = null;
+    cursorRequest.onsuccess();
+    assert.deepEqual(Array.from(await listing), []);
+});
+
+test('without netplay diagnostics persist and settings restore without a panel update', async t => {
+    const { app, data, localStorage, events } = await setup(t, {
+        storage: { 'n64wasm-darkMode': 'true', 'n64wasm-volume': '42' }
+    });
+    app.netplay = null;
+    const panels = () => events.filter(([name]) => name === 'panel').length;
+    const before = panels();
+    app.setDiagnosticsImmediately(true);
+    assert.equal(data.showDiagnostics, true);
+    assert.equal(data.showDiagnosticsTemp, true);
+    assert.equal(localStorage['n64wasm-netplay-diagnostics'], 'true');
+    app.retrieveSettings();
+    assert.equal(data.darkMode, true);
+    assert.equal(data.showDiagnostics, true);
+    assert.equal(panels(), before);
 });

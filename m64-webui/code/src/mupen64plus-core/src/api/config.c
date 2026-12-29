@@ -51,8 +51,7 @@
 /* local types */
 #define MUPEN64PLUS_CFG_NAME "mupen64plus.cfg"
 
-#define SECTION_MAGIC 0xDBDC0580
-
+/* Only the four validated m64p_type values are stored in this private list. */
 typedef struct _config_var {
   char                 *name;
   m64p_type             type;
@@ -66,7 +65,6 @@ typedef struct _config_var {
   } config_var;
 
 typedef struct _config_section {
-  int                     magic;
   char                   *name;
   struct _config_var     *first_var;
   struct _config_section *next;
@@ -76,9 +74,6 @@ typedef config_section *config_list;
 
 /* local variables */
 static int         l_ConfigInit = 0;
-static int         l_SaveConfigOnExit = 0;
-static char       *l_DataDirOverride = NULL;
-static char       *l_ConfigDirOverride = NULL;
 static config_list l_ConfigListActive = NULL;
 static config_list l_ConfigListSaved = NULL;
 
@@ -86,15 +81,14 @@ static config_list l_ConfigListSaved = NULL;
 /* local functions */
 /* --------------- */
 
-static int is_numeric(const char *string)
+/* A handle is opaque. Only dereference pointers from our own active list. */
+static config_section *section_from_handle(m64p_handle handle)
 {
-    char chTemp[16];
-    float fTemp;
-    int rval = sscanf(string, "%f%8s", &fTemp, chTemp);
-
-    /* I want to find exactly one matched input item: a number with no garbage on the end */
-    /* I use sscanf() instead of a custom loop because this routine must handle locales in which the decimal separator is not '.' */
-    return (rval == 1);
+    config_section *section;
+    for (section = l_ConfigListActive; section != NULL; section = section->next)
+        if (section == handle)
+            return section;
+    return NULL;
 }
 
 /* This function returns a pointer to the pointer of the requested section
@@ -144,7 +138,7 @@ static config_var *config_var_create(const char *ParamName, const char *ParamHel
 {
     config_var *var = (config_var *) malloc(sizeof(config_var));
 
-    if (var == NULL || ParamName == NULL)
+    if (var == NULL)
         return NULL;
 
     memset(var, 0, sizeof(config_var));
@@ -194,9 +188,6 @@ static void append_var_to_section(config_section *section, config_var *var)
 {
     config_var *last_var;
 
-    if (section == NULL || var == NULL || section->magic != SECTION_MAGIC)
-        return;
-
     if (section->first_var == NULL)
     {
         section->first_var = var;
@@ -222,9 +213,6 @@ static void delete_var(config_var *var)
 static void delete_section(config_section *pSection)
 {
     config_var *curr_var;
-
-    if (pSection == NULL)
-        return;
 
     curr_var = pSection->first_var;
     while (curr_var != NULL)
@@ -257,14 +245,10 @@ static config_section *config_section_create(const char *ParamName)
 {
     config_section *sec;
 
-    if (ParamName == NULL)
-        return NULL;
-
     sec = (config_section *) malloc(sizeof(config_section));
     if (sec == NULL)
         return NULL;
 
-    sec->magic = SECTION_MAGIC;
     sec->name = strdup(ParamName);
     if (sec->name == NULL)
     {
@@ -280,10 +264,6 @@ static config_section * section_deepcopy(config_section *orig_section)
 {
     config_section *new_section;
     config_var *orig_var, *last_new_var;
-
-    /* Input validation */
-    if (orig_section == NULL)
-        return NULL;
 
     /* create and copy section struct */
     new_section = config_section_create(orig_section->name);
@@ -305,28 +285,21 @@ static config_section * section_deepcopy(config_section *orig_section)
         new_var->type = orig_var->type;
         switch (orig_var->type)
         {
-            case M64TYPE_INT:
-            case M64TYPE_BOOL:
-                new_var->val.integer = orig_var->val.integer;
-                break;
-                
             case M64TYPE_FLOAT:
                 new_var->val.number = orig_var->val.number;
                 break;
 
             case M64TYPE_STRING:
-                if (orig_var->val.string != NULL)
+                new_var->val.string = strdup(orig_var->val.string);
+                if (new_var->val.string == NULL)
                 {
-                    new_var->val.string = strdup(orig_var->val.string);
-                    if (new_var->val.string == NULL)
-                    {
-                        delete_section(new_section);
-                        return NULL;
-                    }
+                    delete_var(new_var);
+                    delete_section(new_section);
+                    return NULL;
                 }
-                else
-                    new_var->val.string = NULL;
-
+                break;
+            default: /* M64TYPE_INT or M64TYPE_BOOL */
+                new_var->val.integer = orig_var->val.integer;
                 break;
         }
 
@@ -343,26 +316,27 @@ static config_section * section_deepcopy(config_section *orig_section)
     return new_section;
 }
 
-static void copy_configlist_active_to_saved(void)
+static m64p_error copy_configlist_active_to_saved(void)
 {
     config_section *curr_section = l_ConfigListActive;
-    config_section *last_section = NULL;
+    config_list staged = NULL;
+    config_section **next_link = &staged;
 
-    /* delete any pre-existing Saved config list */
-    delete_list(&l_ConfigListSaved);
-
-    /* duplicate all of the config sections in the Active list, adding them to the Saved list */
     while (curr_section != NULL)
     {
         config_section *new_section = section_deepcopy(curr_section);
-        if (new_section == NULL) break;
-        if (last_section == NULL)
-            l_ConfigListSaved = new_section;
-        else
-            last_section->next = new_section;
-        last_section = new_section;
+        if (new_section == NULL)
+        {
+            delete_list(&staged);
+            return M64ERR_NO_MEMORY;
+        }
+        *next_link = new_section;
+        next_link = &new_section->next;
         curr_section = curr_section->next;
     }
+    delete_list(&l_ConfigListSaved);
+    l_ConfigListSaved = staged;
+    return M64ERR_SUCCESS;
 }
 
 /* ----------------------------------------------------------- */
@@ -384,18 +358,6 @@ m64p_error ConfigShutdown(void)
     if (!l_ConfigInit)
         return M64ERR_NOT_INIT;
     l_ConfigInit = 0;
-
-    /* free any malloc'd local variables */
-    if (l_DataDirOverride != NULL)
-    {
-        free(l_DataDirOverride);
-        l_DataDirOverride = NULL;
-    }
-    if (l_ConfigDirOverride != NULL)
-    {
-        free(l_ConfigDirOverride);
-        l_ConfigDirOverride = NULL;
-    }
 
     /* free all of the memory in the 2 lists */
     delete_list(&l_ConfigListActive);
@@ -469,8 +431,8 @@ EXPORT m64p_error CALL ConfigListParameters(m64p_handle ConfigSectionHandle, voi
     if (ConfigSectionHandle == NULL || ParameterListCallback == NULL)
         return M64ERR_INPUT_ASSERT;
 
-    section = (config_section *) ConfigSectionHandle;
-    if (section->magic != SECTION_MAGIC)
+    section = section_from_handle(ConfigSectionHandle);
+    if (section == NULL)
         return M64ERR_INPUT_INVALID;
 
     /* walk through this section's parameter list, making a callback for each parameter */
@@ -549,10 +511,6 @@ EXPORT int CALL ConfigHasUnsavedChanges(const char *SectionName)
             return 1;
         switch(active_var->type)
         {
-            case M64TYPE_INT:
-                if (active_var->val.integer != saved_var->val.integer)
-                    return 1;
-                break;
             case M64TYPE_FLOAT:
                 if (active_var->val.number != saved_var->val.number)
                     return 1;
@@ -562,22 +520,13 @@ EXPORT int CALL ConfigHasUnsavedChanges(const char *SectionName)
                     return 1;
                 break;
             case M64TYPE_STRING:
-                if (active_var->val.string == NULL)
-                {
-                    DebugMessage(M64MSG_ERROR, "ConfigHasUnsavedChanges(): Variable '%s' NULL Active string pointer!", active_var->name);
-                    return 1;
-                }
-                if (saved_var->val.string == NULL)
-                {
-                    DebugMessage(M64MSG_ERROR, "ConfigHasUnsavedChanges(): Variable '%s' NULL Saved string pointer!", active_var->name);
-                    return 1;
-                }
                 if (strcmp(active_var->val.string, saved_var->val.string) != 0)
                     return 1;
                 break;
-            default:
-                DebugMessage(M64MSG_ERROR, "ConfigHasUnsavedChanges(): Invalid variable '%s' type %i!", active_var->name, active_var->type);
-                return 1;
+            default: /* M64TYPE_INT */
+                if (active_var->val.integer != saved_var->val.integer)
+                    return 1;
+                break;
         }
         if (active_var->comment != NULL && saved_var->comment != NULL && strcmp(active_var->comment, saved_var->comment) != 0)
             return 1;
@@ -628,10 +577,7 @@ EXPORT m64p_error CALL ConfigSaveFile(void)
     if (!l_ConfigInit)
         return M64ERR_NOT_INIT;
 
-    /* copy the active config list to the saved config list */
-    copy_configlist_active_to_saved();
-
-    return M64ERR_SUCCESS;
+    return copy_configlist_active_to_saved();
 }
 
 EXPORT m64p_error CALL ConfigSaveSection(const char *SectionName)
@@ -687,36 +633,41 @@ EXPORT m64p_error CALL ConfigSetParameter(m64p_handle ConfigSectionHandle, const
 {
     config_section *section;
     config_var *var;
+    char *string = NULL;
 
     /* check input conditions */
     if (!l_ConfigInit)
         return M64ERR_NOT_INIT;
-    if (ConfigSectionHandle == NULL || ParamName == NULL || ParamValue == NULL || (int) ParamType < 1 || (int) ParamType > 4)
+    if (ConfigSectionHandle == NULL || ParamName == NULL || ParamValue == NULL ||
+        ParamType < M64TYPE_INT || ParamType > M64TYPE_STRING)
         return M64ERR_INPUT_ASSERT;
 
-    section = (config_section *) ConfigSectionHandle;
-    if (section->magic != SECTION_MAGIC)
+    section = section_from_handle(ConfigSectionHandle);
+    if (section == NULL)
         return M64ERR_INPUT_INVALID;
 
-    /* if this parameter doesn't already exist, then create it and add it to the section */
+    if (ParamType == M64TYPE_STRING)
+    {
+        string = strdup((const char *)ParamValue);
+        if (string == NULL)
+            return M64ERR_NO_MEMORY;
+    }
+
     var = find_section_var(section, ParamName);
     if (var == NULL)
     {
         var = config_var_create(ParamName, NULL);
         if (var == NULL)
+        {
+            free(string);
             return M64ERR_NO_MEMORY;
+        }
         append_var_to_section(section, var);
     }
 
     /* cleanup old values */
-    switch (var->type)
-    {
-        case M64TYPE_STRING:
-            free(var->val.string);
-	    break;
-        default:
-            break;
-    }
+    if (var->type == M64TYPE_STRING)
+        free(var->val.string);
 
     /* set this parameter's value */
     var->type = ParamType;
@@ -731,13 +682,8 @@ EXPORT m64p_error CALL ConfigSetParameter(m64p_handle ConfigSectionHandle, const
         case M64TYPE_BOOL:
             var->val.integer = (*((int *) ParamValue) != 0);
             break;
-        case M64TYPE_STRING:
-            var->val.string = strdup((char *)ParamValue);
-            if (var->val.string == NULL)
-                return M64ERR_NO_MEMORY;
-            break;
-        default:
-            /* this is logically impossible because of the ParamType check at the top of this function */
+        default: /* M64TYPE_STRING */
+            var->val.string = string;
             break;
     }
 
@@ -752,11 +698,12 @@ EXPORT m64p_error CALL ConfigGetParameter(m64p_handle ConfigSectionHandle, const
     /* check input conditions */
     if (!l_ConfigInit)
         return M64ERR_NOT_INIT;
-    if (ConfigSectionHandle == NULL || ParamName == NULL || ParamValue == NULL || (int) ParamType < 1 || (int) ParamType > 4)
+    if (ConfigSectionHandle == NULL || ParamName == NULL || ParamValue == NULL ||
+        ParamType < M64TYPE_INT || ParamType > M64TYPE_STRING)
         return M64ERR_INPUT_ASSERT;
 
-    section = (config_section *) ConfigSectionHandle;
-    if (section->magic != SECTION_MAGIC)
+    section = section_from_handle(ConfigSectionHandle);
+    if (section == NULL)
         return M64ERR_INPUT_INVALID;
 
     /* if this parameter doesn't already exist, return an error */
@@ -782,7 +729,7 @@ EXPORT m64p_error CALL ConfigGetParameter(m64p_handle ConfigSectionHandle, const
             if (var->type != M64TYPE_BOOL && var->type != M64TYPE_INT) return M64ERR_WRONG_TYPE;
             *((int *) ParamValue) = ConfigGetParamBool(ConfigSectionHandle, ParamName);
             break;
-        case M64TYPE_STRING:
+        default: /* M64TYPE_STRING */
         {
             const char *string;
             if (MaxSize < 1) return M64ERR_INPUT_INVALID;
@@ -792,9 +739,6 @@ EXPORT m64p_error CALL ConfigGetParameter(m64p_handle ConfigSectionHandle, const
             *((char *) ParamValue + MaxSize - 1) = 0;
             break;
         }
-        default:
-            /* this is logically impossible because of the ParamType check at the top of this function */
-            break;
     }
 
     return M64ERR_SUCCESS;
@@ -811,8 +755,8 @@ EXPORT m64p_error CALL ConfigGetParameterType(m64p_handle ConfigSectionHandle, c
     if (ConfigSectionHandle == NULL || ParamName == NULL || ParamType == NULL)
         return M64ERR_INPUT_ASSERT;
 
-    section = (config_section *) ConfigSectionHandle;
-    if (section->magic != SECTION_MAGIC)
+    section = section_from_handle(ConfigSectionHandle);
+    if (section == NULL)
         return M64ERR_INPUT_INVALID;
 
     /* if this parameter doesn't already exist, return an error */
@@ -834,8 +778,8 @@ EXPORT const char * CALL ConfigGetParameterHelp(m64p_handle ConfigSectionHandle,
     if (!l_ConfigInit || ConfigSectionHandle == NULL || ParamName == NULL)
         return NULL;
 
-    section = (config_section *) ConfigSectionHandle;
-    if (section->magic != SECTION_MAGIC)
+    section = section_from_handle(ConfigSectionHandle);
+    if (section == NULL)
         return NULL;
 
     /* if this parameter doesn't exist, return an error */
@@ -861,8 +805,8 @@ EXPORT m64p_error CALL ConfigSetDefaultInt(m64p_handle ConfigSectionHandle, cons
     if (ConfigSectionHandle == NULL || ParamName == NULL)
         return M64ERR_INPUT_ASSERT;
 
-    section = (config_section *) ConfigSectionHandle;
-    if (section->magic != SECTION_MAGIC)
+    section = section_from_handle(ConfigSectionHandle);
+    if (section == NULL)
         return M64ERR_INPUT_INVALID;
 
     /* if this parameter already exists, then just return successfully */
@@ -892,8 +836,8 @@ EXPORT m64p_error CALL ConfigSetDefaultFloat(m64p_handle ConfigSectionHandle, co
     if (ConfigSectionHandle == NULL || ParamName == NULL)
         return M64ERR_INPUT_ASSERT;
 
-    section = (config_section *) ConfigSectionHandle;
-    if (section->magic != SECTION_MAGIC)
+    section = section_from_handle(ConfigSectionHandle);
+    if (section == NULL)
         return M64ERR_INPUT_INVALID;
 
     /* if this parameter already exists, then just return successfully */
@@ -923,8 +867,8 @@ EXPORT m64p_error CALL ConfigSetDefaultBool(m64p_handle ConfigSectionHandle, con
     if (ConfigSectionHandle == NULL || ParamName == NULL)
         return M64ERR_INPUT_ASSERT;
 
-    section = (config_section *) ConfigSectionHandle;
-    if (section->magic != SECTION_MAGIC)
+    section = section_from_handle(ConfigSectionHandle);
+    if (section == NULL)
         return M64ERR_INPUT_INVALID;
 
     /* if this parameter already exists, then just return successfully */
@@ -954,8 +898,8 @@ EXPORT m64p_error CALL ConfigSetDefaultString(m64p_handle ConfigSectionHandle, c
     if (ConfigSectionHandle == NULL || ParamName == NULL || ParamValue == NULL)
         return M64ERR_INPUT_ASSERT;
 
-    section = (config_section *) ConfigSectionHandle;
-    if (section->magic != SECTION_MAGIC)
+    section = section_from_handle(ConfigSectionHandle);
+    if (section == NULL)
         return M64ERR_INPUT_INVALID;
 
     /* if this parameter already exists, then just return successfully */
@@ -980,109 +924,41 @@ EXPORT m64p_error CALL ConfigSetDefaultString(m64p_handle ConfigSectionHandle, c
 }
 
 #include "libretro.h"
-extern retro_environment_t environ_cb;
 
-typedef struct { int value; const char* name; } value_pair;
-
-static int choose_value(const char* value_name, const value_pair* values)
+/* This frontend logs the option name but reads the stored core value. */
+static void log_frontend_option(const char *name)
 {
-   int i;
-   if (value_name)
+   static const struct {
+      const char *key;
+      const char *option;
+   } options[] = {
+      { "R4300Emulator", "parallel-n64-cpucore" },
+      { "ScreenWidth", "parallel-n64-screensize" },
+      { "ScreenHeight", "parallel-n64-screensize" },
+      { "DisableExtraMem", "parallel-n64-disable_expmem" },
+      { "BootDevice", "parallel-n64-boot-device" }
+   };
+   size_t i;
+   for (i = 0; i < sizeof(options) / sizeof(options[0]); ++i)
    {
-       printf("choose_value %s\n",value_name);
-
-    //   struct retro_variable var = { value_name, 0 };
-    //   environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var);
-
-    //   for (i = 0; var.value && values && values[i].name; i ++)
-    //   {
-    //      if (strcmp(values[i].name, var.value) == 0)
-    //         return values[i].value;
-    //   }
+      if (!strcmp(name, options[i].key))
+      {
+         printf("choose_value %s\n", options[i].option);
+         break;
+      }
    }
-
-   return -1;
 }
 
 EXPORT int CALL ConfigGetParamInt(m64p_handle ConfigSectionHandle, const char *ParamName)
 {
-   int i;
    config_section *section;
    config_var *var;
-   static const struct
+
+   if (ParamName == NULL)
    {
-      const char* ParamName;
-      const char* RetroName;
-      const value_pair Values[32];
-   }   libretro_translate[] =
-   {
-      { "R4300Emulator", "parallel-n64-cpucore", { { 0, "pure_interpreter" }, { 1, "cached_interpreter" }, { 2, "dynamic_recompiler" }, { 3, "neb_dynamic_recompiler" }, { 0, 0 } } },
-      { "ScreenWidth", "parallel-n64-screensize", { 
-                                                { 320, "320x200" },
-                                                { 320, "320x240" },
-                                                { 400, "400x256" },
-                                                { 512, "512x384" },
-                                                { 640, "640x200" },
-                                                { 640, "640x350" },
-                                                { 640, "640x400" },
-                                                { 640, "640x480" },
-                                                { 800, "800x600" },
-                                                { 960, "960x720" },
-                                                { 856,  "856x480" },
-                                                { 512,  "512x256" },
-                                                { 1024, "1024x768" },
-                                                { 1280, "1280x1024" },
-                                                { 1600, "1600x1200" },
-                                                { 400, "400x300" },
-                                                { 1152, "1152x864" },
-                                                { 1280, "1280x960" },
-                                                { 1600, "1600x1024" },
-                                                { 1920, "1920x1440" },
-                                                { 2048, "2048x1536" },
-                                                { 2048, "2048x2048" },
-                                                { 0, 0 } 
-                                             }
-      },
-      { "ScreenHeight", "parallel-n64-screensize", { 
-                                                 { 200, "320x200" },
-                                                 { 240, "320x240" },
-                                                 { 256, "400x256" },
-                                                 { 384, "512x384" },
-                                                 { 200, "640x200" },
-                                                 { 350, "640x350" },
-                                                 { 400, "640x400" },
-                                                 { 480, "640x480" },
-                                                 { 600, "800x600" },
-                                                 { 720, "960x720" },
-                                                 { 480, "856x480" },
-                                                 { 256, "512x256" },
-                                                 { 768, "1024x768" },
-                                                 { 1024, "1280x1024" },
-                                                 { 1200, "1600x1200" },
-                                                 { 300, "400x300" },
-                                                 { 854, "1152x864" },
-                                                 { 960, "1280x960" },
-                                                 { 1024, "1600x1024" },
-                                                 { 1440, "1920x1440" },
-                                                 { 1536, "2048x1536" },
-                                                 { 2048, "2048x2048" },
-                                                 { 0, 0 } 
-                                              } 
-      },
-      { "DisableExtraMem", "parallel-n64-disable_expmem", {
-                                                        { 0, "enabled" },
-                                                        { 1, "disabled" },
-                                                     }
-      },
-      {
-         "BootDevice", "parallel-n64-boot-device",
-         {
-            { 0, "Default" },
-            { 1, "64DD IPL" },
-         }
-      }, 
-      { 0, 0, { {0, 0} } }
-   };
+      DebugMessage(M64MSG_ERROR, "ConfigGetParamInt(): Input assertion!");
+      return 0;
+   }
 
    if (!strcmp(ParamName, "AnisoFilter"))
 #ifdef HAVE_OPENGLES
@@ -1091,26 +967,17 @@ EXPORT int CALL ConfigGetParamInt(m64p_handle ConfigSectionHandle, const char *P
    return 1;
 #endif
 
-   for (i = 0; libretro_translate[i].ParamName; i ++)
-   {
-      if (strcmp(ParamName, libretro_translate[i].ParamName) == 0)
-      {
-         int result = choose_value(libretro_translate[i].RetroName, libretro_translate[i].Values);
-         if (result >= 0)
-            return result;
-         break;
-      }
-   }
+   log_frontend_option(ParamName);
 
    /* check input conditions */
-   if (!l_ConfigInit || ConfigSectionHandle == NULL || ParamName == NULL)
+   if (!l_ConfigInit || ConfigSectionHandle == NULL)
    {
       DebugMessage(M64MSG_ERROR, "ConfigGetParamInt(): Input assertion!");
       return 0;
    }
 
-   section = (config_section *) ConfigSectionHandle;
-   if (section->magic != SECTION_MAGIC)
+   section = section_from_handle(ConfigSectionHandle);
+   if (section == NULL)
    {
       DebugMessage(M64MSG_ERROR, "ConfigGetParamInt(): ConfigSectionHandle invalid!");
       return 0;
@@ -1127,20 +994,15 @@ EXPORT int CALL ConfigGetParamInt(m64p_handle ConfigSectionHandle, const char *P
    /* translate the actual variable type to an int */
    switch(var->type)
    {
-      case M64TYPE_INT:
-         return var->val.integer;
       case M64TYPE_FLOAT:
          return (int) var->val.number;
       case M64TYPE_BOOL:
          return (var->val.integer != 0);
       case M64TYPE_STRING:
          return atoi(var->val.string);
-      default:
-         DebugMessage(M64MSG_ERROR, "ConfigGetParamInt(): invalid internal parameter type for '%s'", ParamName);
-         return 0;
+      default: /* M64TYPE_INT */
+         return var->val.integer;
    }
-
-   return 0;
 }
 
 EXPORT float CALL ConfigGetParamFloat(m64p_handle ConfigSectionHandle, const char *ParamName)
@@ -1155,8 +1017,8 @@ EXPORT float CALL ConfigGetParamFloat(m64p_handle ConfigSectionHandle, const cha
         return 0.0;
     }
 
-    section = (config_section *) ConfigSectionHandle;
-    if (section->magic != SECTION_MAGIC)
+    section = section_from_handle(ConfigSectionHandle);
+    if (section == NULL)
     {
         DebugMessage(M64MSG_ERROR, "ConfigGetParamFloat(): ConfigSectionHandle invalid!");
         return 0.0;
@@ -1173,54 +1035,31 @@ EXPORT float CALL ConfigGetParamFloat(m64p_handle ConfigSectionHandle, const cha
     /* translate the actual variable type to an int */
     switch(var->type)
     {
-        case M64TYPE_INT:
-            return (float) var->val.integer;
         case M64TYPE_FLOAT:
             return var->val.number;
         case M64TYPE_BOOL:
             return (var->val.integer != 0) ? 1.0f : 0.0f;
         case M64TYPE_STRING:
             return (float) atof(var->val.string);
-        default:
-            DebugMessage(M64MSG_ERROR, "ConfigGetParamFloat(): invalid internal parameter type for '%s'", ParamName);
-            return 0.0;
+        default: /* M64TYPE_INT */
+            return (float) var->val.integer;
     }
-
-    return 0.0;
 }
 
 
 EXPORT int CALL ConfigGetParamBool(m64p_handle ConfigSectionHandle, const char *ParamName)
 {
-   int i;
    config_section *section;
    config_var *var;
-   static const struct
-   {
-      const char* ParamName;
-      const char* RetroName;
-      const value_pair Values[32];
-   }   libretro_translate[] =
-   {
-      { "64DD", "parallel-n64-64dd-hardware",
-         {
-            { 0, "disabled" }, { 1, "enabled" }
-         }
-      },
-      { 0, 0, { {0, 0} } }
-   };
 
-   for (i = 0; libretro_translate[i].ParamName; i ++)
+   if (ParamName == NULL)
    {
-      if (strcmp(ParamName, libretro_translate[i].ParamName) == 0)
-      {
-         int result = choose_value(libretro_translate[i].RetroName, libretro_translate[i].Values);
-         if (result >= 0)
-            return result;
-         break;
-      }
+      DebugMessage(M64MSG_ERROR, "ConfigGetParamBool(): Input assertion!");
+      return 0;
    }
 
+   if (!strcmp(ParamName, "64DD"))
+      printf("choose_value %s\n", "parallel-n64-64dd-hardware");
 
    if (!strcmp(ParamName, "DisplayListToGraphicsPlugin"))
    {
@@ -1260,14 +1099,14 @@ EXPORT int CALL ConfigGetParamBool(m64p_handle ConfigSectionHandle, const char *
 #endif
 
    /* check input conditions */
-   if (!l_ConfigInit || ConfigSectionHandle == NULL || ParamName == NULL)
+   if (!l_ConfigInit || ConfigSectionHandle == NULL)
    {
       DebugMessage(M64MSG_ERROR, "ConfigGetParamBool(): Input assertion!");
       return 0;
    }
 
-   section = (config_section *) ConfigSectionHandle;
-   if (section->magic != SECTION_MAGIC)
+   section = section_from_handle(ConfigSectionHandle);
+   if (section == NULL)
    {
       DebugMessage(M64MSG_ERROR, "ConfigGetParamBool(): ConfigSectionHandle invalid!");
       return 0;
@@ -1284,20 +1123,15 @@ EXPORT int CALL ConfigGetParamBool(m64p_handle ConfigSectionHandle, const char *
    /* translate the actual variable type to an int */
    switch(var->type)
    {
-      case M64TYPE_INT:
-         return (var->val.integer != 0);
       case M64TYPE_FLOAT:
          return (var->val.number != 0.0);
       case M64TYPE_BOOL:
          return var->val.integer;
       case M64TYPE_STRING:
          return (strcasecmp(var->val.string, "true") == 0);
-      default:
-         DebugMessage(M64MSG_ERROR, "ConfigGetParamBool(): invalid internal parameter type for '%s'", ParamName);
-         return 0;
+      default: /* M64TYPE_INT */
+         return (var->val.integer != 0);
    }
-
-   return 0;
 }
 
 EXPORT const char * CALL ConfigGetParamString(m64p_handle ConfigSectionHandle, const char *ParamName)
@@ -1313,8 +1147,8 @@ EXPORT const char * CALL ConfigGetParamString(m64p_handle ConfigSectionHandle, c
         return "";
     }
 
-    section = (config_section *) ConfigSectionHandle;
-    if (section->magic != SECTION_MAGIC)
+    section = section_from_handle(ConfigSectionHandle);
+    if (section == NULL)
     {
         DebugMessage(M64MSG_ERROR, "ConfigGetParamString(): ConfigSectionHandle invalid!");
         return "";
@@ -1331,10 +1165,6 @@ EXPORT const char * CALL ConfigGetParamString(m64p_handle ConfigSectionHandle, c
     /* translate the actual variable type to an int */
     switch(var->type)
     {
-        case M64TYPE_INT:
-            snprintf(outstr, 63, "%i", var->val.integer);
-            outstr[63] = 0;
-            return outstr;
         case M64TYPE_FLOAT:
             snprintf(outstr, 63, "%f", var->val.number);
             outstr[63] = 0;
@@ -1343,12 +1173,11 @@ EXPORT const char * CALL ConfigGetParamString(m64p_handle ConfigSectionHandle, c
             return (var->val.integer ? "True" : "False");
         case M64TYPE_STRING:
             return var->val.string;
-        default:
-            DebugMessage(M64MSG_ERROR, "ConfigGetParamString(): invalid internal parameter type for '%s'", ParamName);
-            return "";
+        default: /* M64TYPE_INT */
+            snprintf(outstr, 63, "%i", var->val.integer);
+            outstr[63] = 0;
+            return outstr;
     }
-
-  return "";
 }
 
 /* ------------------------------------------------------ */

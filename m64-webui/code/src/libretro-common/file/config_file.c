@@ -203,7 +203,12 @@ static void add_sub_conf(config_file_t *conf, char *path)
       /* Add include list */
       node->path = strdup(path);
 
-      if (head)
+      if (!node->path)
+      {
+         free(node);
+         node = NULL;
+      }
+      else if (head)
       {
          while (head->next)
             head = head->next;
@@ -466,12 +471,14 @@ config_file_t *config_file_new_from_string(const char *from_string)
 {
    size_t i;
    struct string_list *lines = NULL;
-   struct config_file *conf = (struct config_file*)malloc(sizeof(*conf));
-   if (!conf)
-      return NULL;
+   struct config_file *conf = NULL;
 
    if (!from_string)
-      return conf;
+      return NULL;
+
+   conf = (struct config_file*)malloc(sizeof(*conf));
+   if (!conf)
+      return NULL;
 
    conf->path          = NULL;
    conf->entries       = NULL;
@@ -531,12 +538,16 @@ static struct config_entry_list *config_get_entry(const config_file_t *conf,
       const char *key, struct config_entry_list **prev)
 {
    struct config_entry_list *entry    = NULL;
-   struct config_entry_list *previous = prev ? *prev : NULL;
+   struct config_entry_list *previous = NULL;
 
    for (entry = conf->entries; entry; entry = entry->next)
    {
       if (string_is_equal(key, entry->key))
+      {
+         if (prev)
+            *prev = previous;
          return entry;
+      }
 
       previous = entry;
    }
@@ -672,7 +683,12 @@ bool config_get_string(config_file_t *conf, const char *key, char **str)
 
    if (entry)
    {
-      *str = strdup(entry->value);
+      char *copy = strdup(entry->value);
+
+      if (!copy)
+         return false;
+
+      *str = copy;
       return true;
    }
    return false;
@@ -680,7 +696,7 @@ bool config_get_string(config_file_t *conf, const char *key, char **str)
 
 bool config_get_config_path(config_file_t *conf, char *s, size_t len)
 {
-   if (!conf)
+   if (!conf || !s || !conf->path)
       return false;
 
    return strlcpy(s, conf->path, len);
@@ -737,18 +753,30 @@ bool config_get_bool(config_file_t *conf, const char *key, bool *in)
 
 void config_set_string(config_file_t *conf, const char *key, const char *val)
 {
-   struct config_entry_list *last  = conf->entries;
-   struct config_entry_list *entry = config_get_entry(conf, key, &last);
-
-   if (entry && !entry->readonly)
-   {
-      free(entry->value);
-      entry->value = strdup(val);
-      return;
-   }
+   struct config_entry_list *last  = NULL;
+   struct config_entry_list *entry = NULL;
 
    if (!val)
       return;
+
+   entry = config_get_entry(conf, key, &last);
+
+   if (entry)
+   {
+      char *copy = NULL;
+
+      /* Entries from an #include are read-only. */
+      if (entry->readonly)
+         return;
+
+      copy = strdup(val);
+      if (!copy)
+         return;
+
+      free(entry->value);
+      entry->value = copy;
+      return;
+   }
 
    entry = (struct config_entry_list*)malloc(sizeof(*entry));
    if (!entry)
@@ -756,27 +784,43 @@ void config_set_string(config_file_t *conf, const char *key, const char *val)
 
    entry->readonly  = false;
    entry->key       = strdup(key);
-   entry->value     = strdup(val);
+   entry->value     = entry->key ? strdup(val) : NULL;
    entry->next      = NULL;
+
+   if (!entry->key || !entry->value)
+   {
+      free(entry->key);
+      free(entry->value);
+      free(entry);
+      return;
+   }
 
    if (last)
       last->next    = entry;
    else
       conf->entries = entry;
+   conf->tail       = entry;
 }
 
 void config_unset(config_file_t *conf, const char *key)
 {
-   struct config_entry_list *last  = conf->entries;
-   struct config_entry_list *entry = config_get_entry(conf, key, &last);
+   struct config_entry_list *prev  = NULL;
+   struct config_entry_list *entry = config_get_entry(conf, key, &prev);
 
    if (!entry)
       return;
 
-   entry->key   = NULL;
-   entry->value = NULL;
+   if (prev)
+      prev->next = entry->next;
+   else
+      conf->entries = entry->next;
+
+   if (conf->tail == entry)
+      conf->tail = prev;
+
    free(entry->key);
    free(entry->value);
+   free(entry);
 }
 
 void config_set_path(config_file_t *conf, const char *entry, const char *val)

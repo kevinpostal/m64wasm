@@ -151,6 +151,16 @@ RFILE *filestream_open(const char *path, unsigned mode, unsigned hints)
       return NULL;
 
    output             = (RFILE*)malloc(sizeof(RFILE));
+
+   if (!output)
+   {
+      if (filestream_close_cb != NULL)
+         filestream_close_cb(fp);
+      else
+         retro_vfs_file_close_impl((libretro_vfs_implementation_file*)fp);
+      return NULL;
+   }
+
    output->error_flag = false;
    output->eof_flag   = false;
    output->hfile      = fp;
@@ -250,7 +260,23 @@ int64_t filestream_read(RFILE *stream, void *s, int64_t len)
    if (output == vfs_error_return_value)
       stream->error_flag = true;
    if (output < len)
+   {
+      /* On the buffered fallback path, fread() reports an error
+       * (e.g. EISDIR when reading a directory) as a short or zero
+       * read, indistinguishable from EOF. Surface it as -1 with
+       * the error flag set so callers do not treat the error as
+       * end-of-file; a genuine EOF has no stream error set. The
+       * implementation handle may only be inspected when no
+       * callback VFS is installed. */
+      if (filestream_read_cb == NULL &&
+            retro_vfs_file_error_impl(
+                  (libretro_vfs_implementation_file*)stream->hfile))
+      {
+         stream->error_flag = true;
+         return -1;
+      }
       stream->eof_flag = true;
+   }
 
    return output;
 }
@@ -396,8 +422,6 @@ int64_t filestream_read_file(const char *path, void **buf, int64_t *len)
    content_buf      = malloc((size_t)(content_buf_size + 1));
 
    if (!content_buf)
-      goto error;
-   if ((int64_t)(uint64_t)(content_buf_size + 1) != (content_buf_size + 1))
       goto error;
 
    ret = filestream_read(file, content_buf, (int64_t)content_buf_size);

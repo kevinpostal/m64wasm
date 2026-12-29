@@ -89,7 +89,7 @@ size_t utf8_conv_utf32(uint32_t *out, size_t out_chars,
 bool utf16_conv_utf8(uint8_t *out, size_t *out_chars,
      const uint16_t *in, size_t in_size)
 {
-   static uint8_t kUtf8Limits[5] = { 0xC0, 0xE0, 0xF0, 0xF8, 0xFC };
+   static const uint8_t kUtf8Limits[] = { 0xC0, 0xE0, 0xF0 };
    size_t out_pos = 0;
    size_t in_pos  = 0;
 
@@ -124,9 +124,8 @@ bool utf16_conv_utf8(uint8_t *out, size_t *out_chars,
          value = (((value - 0xD800) << 10) | (c2 - 0xDC00)) + 0x10000;
       }
 
-      for (numAdds = 1; numAdds < 5; numAdds++)
-         if (value < (((uint32_t)1) << (numAdds * 5 + 6)))
-            break;
+      /* A validated surrogate pair produces at most U+10FFFF. */
+      numAdds = value < 0x800 ? 1 : value < 0x10000 ? 2 : 3;
       if (out)
          out[out_pos] = (char)(kUtf8Limits[numAdds - 1]
                + (value >> (6 * numAdds)));

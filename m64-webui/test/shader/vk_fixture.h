@@ -15,6 +15,17 @@ struct Buffer {
     size_t size;
 };
 
+struct Image {
+    VkImage handle;
+    VkImageView view;
+    VkDeviceMemory memory;
+};
+
+struct Image image(VkFormat format, VkExtent3D extent, VkImageUsageFlags usage);
+void destroy(struct Image img);
+void transition(struct Image img, VkImageLayout from, VkImageLayout to);
+void bind_storage_image(VkImageView view);
+void extract(const char *name, const char *comp, int probed);
 uint32_t memory_type(VkMemoryRequirements req, VkMemoryPropertyFlags flags);
 struct Buffer buffer(size_t size);
 void release(struct Buffer buf);
@@ -25,3 +36,5 @@ void compute(const char *name, const char *comp, int probed);
 void bind_sets(VkPipelineBindPoint point);
 void bind_buffer(unsigned set, unsigned index, struct Buffer buf);
 void bind_image(VkImageView view, VkSampler sampler);
+void bind_texel_buffer(VkBufferView view);
+void bind_two_sets(void);

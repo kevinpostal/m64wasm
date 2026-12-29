@@ -48,22 +48,20 @@ size_t strlcpy(char *dest, const char *source, size_t size)
 
 size_t strlcat(char *dest, const char *source, size_t size)
 {
-   size_t len = strlen(dest);
-
-   dest += len;
-
-   if (len > size)
-      size = 0;
-   else
-      size -= len;
-
-   return len + strlcpy(dest, source, size);
+   size_t len = 0;
+   while (len < size && dest[len] != '\0')
+      ++len;
+   if (len == size)
+      return size + strlen(source);
+   return len + strlcpy(dest + len, source, size - len);
 }
 #endif
 
 char *strldup(const char *s, size_t n)
 {
-   char *dst = (char*)malloc(sizeof(char) * (n + 1));
-   strlcpy(dst, s, n);
+   size_t size = n ? n : 1;
+   char *dst = malloc(size);
+   if (dst != NULL)
+      strlcpy(dst, s, size);
    return dst;
 }

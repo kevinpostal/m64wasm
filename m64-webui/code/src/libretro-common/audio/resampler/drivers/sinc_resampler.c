@@ -657,11 +657,11 @@ static void sinc_init_table_kaiser(rarch_sinc_resampler_t *resamp,
 }
 
 static void sinc_init_table_lanczos(rarch_sinc_resampler_t *resamp, double cutoff,
-      float *phase_table, int phases, int taps, bool calculate_delta)
+      float *phase_table, int phases, int taps)
 {
    int i, j;
    double    window_mod = lanzcos_window_function(0.0); /* Need to normalize w(0) to 1.0. */
-   int           stride = calculate_delta ? 2 : 1;
+   int           stride = 1;
    double     sidelobes = taps / 2.0;
 
    for (i = 0; i < phases; i++)
@@ -680,37 +680,6 @@ static void sinc_init_table_lanczos(rarch_sinc_resampler_t *resamp, double cutof
       }
    }
 
-   if (calculate_delta)
-   {
-      int phase;
-      int p;
-
-      for (p = 0; p < phases - 1; p++)
-      {
-         for (j = 0; j < taps; j++)
-         {
-            float delta = phase_table[(p + 1) * stride * taps + j] -
-               phase_table[p * stride * taps + j];
-            phase_table[(p * stride + 1) * taps + j] = delta;
-         }
-      }
-
-      phase = phases - 1;
-      for (j = 0; j < taps; j++)
-      {
-         float val, delta;
-         double sinc_phase;
-         int n               = j * phases + (phase + 1);
-         double window_phase = (double)n / (phases * taps); /* (0, 1]. */
-         window_phase        = 2.0 * window_phase - 1.0; /* (-1, 1] */
-         sinc_phase          = sidelobes * window_phase;
-
-         val                 = cutoff * sinc(M_PI * sinc_phase * cutoff) *
-            lanzcos_window_function(window_phase) / window_mod;
-         delta = (val - phase_table[phase * stride * taps + j]);
-         phase_table[(phase * stride + 1) * taps + j] = delta;
-      }
-   }
 }
 
 static void *resampler_sinc_new(const struct resampler_config *config,
@@ -816,11 +785,17 @@ static void *resampler_sinc_new(const struct resampler_config *config,
    re->buffer_l    = re->main_buffer + phase_elems;
    re->buffer_r    = re->buffer_l + 2 * re->taps;
 
+   /* memalign_alloc does not zero its storage; the twin ring buffers
+    * (4 * taps floats laid out contiguously after the phase table)
+    * must start silent so a fresh instance's first outputs are
+    * deterministic. */
+   memset(re->buffer_l, 0, sizeof(float) * 4 * re->taps);
+
    switch (re->window_type)
    {
       case SINC_WINDOW_LANCZOS:
          sinc_init_table_lanczos(re, cutoff, re->phase_table,
-               1 << re->phase_bits, re->taps, false);
+               1 << re->phase_bits, re->taps);
          break;
       case SINC_WINDOW_KAISER:
          sinc_init_table_kaiser(re, cutoff, re->phase_table,
