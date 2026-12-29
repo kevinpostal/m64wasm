@@ -687,10 +687,10 @@ window["myApp"].setupInputController();
 
 window["Module"]["locateFile"] = function(path, prefix) {
     if (path == 'n64wasm.wasm')
-        return prefix + path + '?v=14';
+        return prefix + path + '?v=15';
     return prefix + path;
 };
 
 var script = document.createElement('script');
-script.src = 'n64wasm.js?v=14'
+script.src = 'n64wasm.js?v=15'
 document.getElementsByTagName('head')[0].appendChild(script);

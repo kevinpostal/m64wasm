@@ -1,9 +1,7 @@
-name: Unit coverage
+name: Repository-wide coverage
 
 on:
-  pull_request:
-  push:
-    branches: [main, test/full-unit-coverage, test/coverage-followup]
+  workflow_dispatch:
 
 permissions:
   contents: read

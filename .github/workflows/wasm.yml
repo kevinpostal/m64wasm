@@ -1,0 +1,38 @@
+name: WebAssembly
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build WebAssembly and run Web UI tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.24.0'
+      - run: npm ci --ignore-scripts --prefix tools/coverage
+      - name: Run Web UI regressions
+        env:
+          NODE_PATH: ${{ github.workspace }}/tools/coverage/node_modules
+        run: node --test m64-webui/test/*.test.js m64-webui/server/netplay/netplay-relay.test.js m64-webui/server/netplay/netplay-relay.unit.test.js
+      - name: Build from the checked-out C and C++ sources
+        env:
+          WASM_SDK_IMAGE: emscripten/emsdk@sha256:cbeeb7cccd2e7915fe0596345f10bfdec5578cc0386aaa823ad6f1d41910619f
+        run: |
+          build=$(mktemp -d)
+          git archive HEAD m64-webui/code | tar -xf - -C "$build"
+          mkdir "$build/m64-webui/dist"
+          docker run --rm --volume "$build:/src" --workdir /src "$WASM_SDK_IMAGE" \
+            bash -ec 'emcc --version && make -C m64-webui/code -j4'
+          node --check "$build/m64-webui/dist/n64wasm.js"
+          node -e 'new WebAssembly.Module(require("node:fs").readFileSync(process.argv[1]))' \
+            "$build/m64-webui/dist/n64wasm.wasm"

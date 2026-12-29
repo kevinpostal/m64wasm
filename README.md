@@ -47,7 +47,9 @@ node --test m64-webui/test/*.test.js m64-webui/server/netplay/netplay-relay.test
 cargo test --locked --manifest-path m64-netplayd/Cargo.toml
 ```
 
-Unit coverage is separate. With Python 3.12, Clang/LLVM 18, CMake and Ninja, run the web and native collectors from the repository root:
+The [WebAssembly workflow](.github/workflows/wasm.yml) runs Web UI regressions and builds the emulator from source with Emscripten 2.0.7 on pull requests and pushes to `main`.
+
+Run the [repository-wide coverage workflow](.github/workflows/unit-coverage.yml) manually to audit additional targets. With Python 3.12, Clang/LLVM 18, CMake and Ninja, run the web and native collectors from the repository root:
 
 ```sh
 export COVERAGE_DIR="$(mktemp -d)"
@@ -57,7 +59,7 @@ python3 tools/coverage/run.py collect web
 python3 tools/coverage/run.py collect native
 ```
 
-The [coverage workflow](.github/workflows/unit-coverage.yml) also collects PHP, Rust, ISA, shader and script evidence. Run `python3 tools/coverage/run.py check` with all seven reports from the same revision in `$COVERAGE_DIR`. See `summary.md` for misses and unmeasured builds. Exit 1 means coverage is incomplete; exit 2 means evidence is missing or invalid. The gate remains red while any production variant lacks verified coverage.
+The full coverage audit also collects PHP, Rust, ISA, shader and script evidence. Run `python3 tools/coverage/run.py check` with all seven reports from the same revision in `$COVERAGE_DIR`. See `summary.md` for misses and unmeasured builds. Exit code 1 reports incomplete coverage. Exit code 2 reports missing or invalid evidence.
 
 ## Credits
 
