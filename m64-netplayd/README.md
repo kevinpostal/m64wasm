@@ -141,9 +141,11 @@ Configure the Web UI with only `host[:port][/path]`, for example
 `netplay.example/netplay`. It automatically tries WebTransport first and then
 secure WebSocket; the browser adapter supplies HTTPS, WSS, and default port 443
 internally. WebTransport accepts both `/` and `NETPLAY_PATH`, allowing a bare
-hostname to work without a path. Gameplay uses one
-reliable ordered WebTransport stream: delayed lockstep needs every input, so
-unreliable datagrams would make packet loss stall the game permanently. Only
+hostname to work without a path. Gameplay uses one reliable ordered
+WebTransport stream. In host-paced matches, the relay routes guest `input`
+samples tagged with `input_epoch` only to player 1. The host sends a complete
+frame to every guest. Ordinary lockstep inputs still reach every other player.
+The browsers negotiate this extension within protocol 7. Only
 the disposable connection-quality probes use WebTransport datagrams, keeping
 their RTT measurement independent of reliable-stream head-of-line delay.
 

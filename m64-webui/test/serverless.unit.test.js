@@ -526,6 +526,15 @@ test('running-room controls enforce sender roles and route acknowledgments only 
         assert.deepEqual(messages.pop(), { type, player: 2 });
     }
     assert.deepEqual([messages, sent], [[], []]);
+    const sample = { type: 'input', frame: 10, input_epoch: 1, sample: 42 };
+    ctl.onMessage(sample, guest);
+    assert.deepEqual(messages.pop(), { ...sample, player: 2 });
+    assert.deepEqual(sent, []);
+    const frame = { type: 'input', frame: 11, input_epoch: 1, ports: [0, 42, 0, 0], fallback: 4 };
+    send(frame);
+    assert.deepEqual(sent.splice(0).map(packet => packet.data), [
+        { ...frame, player: 1 }, { ...frame, player: 1 }
+    ]);
     ctl.onMessage({ type: 'state_hash', frame: 11 }, guest);
     assert.deepEqual(messages.pop(), { type: 'state_hash', player: 2, frame: 11 });
     const report = { type: 'quality_report', rtt_ms: 0, jitter_ms: 60000 };
@@ -1291,6 +1300,24 @@ function failWrites(t, ...actions) {
         t.mock.method(action, 'send', data => Promise.reject(new Error(data.type)));
     }
 }
+
+test('a departed guest’s delayed send failure leaves the remaining direct match running', async t => {
+    const { room, ctl, send, errors, messages } = open(t, 'host', { maxPlayers: 3 });
+    send(create);
+    for (const peerId of ['guest', 'other']) {
+        room.onPeerJoin(peerId);
+        ctl.onMessage(join, { peerId });
+    }
+    const pending = Promise.withResolvers();
+    t.mock.method(ctl, 'send', (_, { target }) => target === 'guest' ? pending.promise : undefined);
+    send({ type: 'input', frame: 0, input_epoch: 1, ports: [0, 0, 0, 0], fallback: 0 });
+    room.onPeerLeave('guest');
+    pending.reject(new Error('channel closed'));
+    await nextTurn();
+    assert.deepEqual(errors, []);
+    assert.equal(messages.at(-1).type, 'room_started');
+    assert.deepEqual(messages.at(-1).player_slots, [1, 3]);
+});
 
 test('host reports boot, rejection, offer and control failures to the socket', async t => {
     const { socket, boot, ctl, room, errors } = open(t, 'host', { romOffer: game });

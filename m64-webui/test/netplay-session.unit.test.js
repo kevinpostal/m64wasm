@@ -2308,10 +2308,266 @@ test('the host gates the snapshot and resume on every remote, deduplicating read
     peer.receive('peer_ready', { ...ready, player: 2 });
     assert.equal(n.state, 'paused');
     peer.receive('peer_ready', { ...ready, player: 4 });
-    assert.deepEqual(peer.messages('resume'), [{ type: 'resume', frame: 0, initial: true, input_delay: 2 }]);
+    assert.deepEqual(peer.messages('resume'), [{ type: 'resume', frame: 0, initial: true,
+        input_delay: 2, input_epoch: 1 }]);
     assert.equal(n.state, 'running');
     assert.equal(n.deltaBaseReady(), true);
+    n.lastLocalHash = otherHash;
+    peer.receive('peer_ready', { ...ready, player: 4 });
+    assert.equal(n.state, 'running');
+    assert.equal(peer.messages('resume').length, 1);
+    assert.equal(n.compatibilityHello().host_frames, true);
+    assert.equal('host_frames' in JSON.parse(n.matchmakingKey()), false);
 });
+
+test('one legacy guest keeps a large match in delayed lockstep', async t => {
+    const { n, peer, animate, frames } = await started(t, 'host', [1, 2, 3]);
+    compatible(peer, 2);
+    const legacy = n.compatibilityHello();
+    delete legacy.host_frames;
+    peer.receive('hello', { ...legacy, player: 3 });
+    peer.receive('peer_ready', { phase: 'compatibility', player: 3 });
+    await Promise.resolve();
+    for (const player of [1, 2, 3])
+        n.connectionQuality.set(player, { rtt: 100, jitter: 0 });
+    for (const player of [2, 3])
+        peer.receive('peer_ready', { phase: 'initial_state_loaded', frame: 0, hash, player });
+    assert.deepEqual(peer.messages('resume'), [
+        { type: 'resume', frame: 0, initial: true, input_delay: 9 }
+    ]);
+    peer.receive('input', input);
+    animate();
+    assert.deepEqual(n.missingInputPlayers, [3]);
+    assert.deepEqual(frames, []);
+});
+
+test('the host can opt into strict lockstep before creating the room', async t => {
+    const { n, el, load } = fixture(t);
+    await load();
+    const toggle = el('HostFrames');
+    assert.equal(toggle.checked, true);
+    assert.equal(toggle.disabled, false);
+    toggle.click();
+    const peer = new Peer();
+    n.beginTransportSession('host', peer, room);
+    peer.open();
+    const roster = { room, player_slots: [1, 2, 3], max_players: 3, input_delay: 2 };
+    peer.receive('room_join', { ...roster, role: 'host', player: 1 });
+    assert.equal(toggle.disabled, true);
+    peer.receive('room_started', { ...roster, status: 'running' });
+    for (const player of [2, 3]) compatible(peer, player);
+    await Promise.resolve();
+    for (const player of [2, 3])
+        peer.receive('peer_ready', { phase: 'initial_state_loaded', frame: 0, hash, player });
+    assert.equal(n.state, 'running');
+    assert.equal(n.inputEpoch, 0);
+    assert.deepEqual(peer.messages('input').map(m => m.frame), [0, 1]);
+});
+
+test('only the host fills gaps, releases stale controls and retries an unsent frame', async t => {
+    const { n, peer, animate, tick, ports, el, core } = await started(t, 'host', [1, 2, 4]);
+    n.startRunning(0, true, 7);
+    const send = peer.send.bind(peer);
+    peer.send = () => { throw new Error('busy'); };
+    const sample = { player: 4, frame: 0, input_epoch: 7, sample: 0x807f0001 };
+    peer.receive('input', sample);
+    animate();
+    assert.equal(n.currentFrame, 0);
+    assert.equal(ports.length, 0);
+    peer.send = send;
+    core._netplay_capture_local_input = () => 0;
+    for (const invalid of [{ player: 3 }, { frame: 1 }, {}, { input_epoch: 6 }])
+        peer.receive('input', { ...sample, sample: 99, ...invalid });
+    for (let i = 0; i < 8; i++) {
+        if (i === 7) peer.receive('input', { ...sample, frame: 4, sample: 5 });
+        tick(17);
+        animate();
+    }
+    const packets = peer.messages('input');
+    assert.deepEqual(packets.map(p => p.frame), [0, 1, 2, 3, 4, 5, 6, 7]);
+    assert.deepEqual(packets[2].ports, [0x807f1234, 0, 0, sample.sample]);
+    assert.deepEqual(packets.map(p => p.fallback), [0, 0, 2, 10, 10, 10, 10, 2]);
+    assert.deepEqual(ports.filter(([slot]) => slot === 3).slice(2), [
+        ...Array(4).fill([3, 1, 127, -128]), [3, 0, 0, 0], [3, 5, 0, 0]
+    ]);
+    assert.deepEqual(n.stats.fallbackFrames, [0, 6, 0, 4]);
+    n.updatePanel(false, true);
+    assert.match(el('InputPolicy').textContent, /P2 6 · P4 4/);
+    assert.match(n.connectionStatsText(), /Fallback frames: P2 6 · P4 4/);
+});
+
+test('a partial broadcast is retried unchanged and newly arrived input goes to the next frame', async t => {
+    const { n, peer, animate, tick, core } = await started(t, 'host', [1, 2, 3]);
+    n.applyNegotiatedInputDelay(0);
+    n.startRunning(0, true, 1);
+    const send = peer.send.bind(peer);
+    peer.send = data => {
+        send(data);
+        throw new Error('last peer busy');
+    };
+    animate();
+    peer.send = send;
+    core._netplay_capture_local_input = () => 0;
+    peer.receive('input', { input_epoch: 1, player: 2, frame: 0, sample: 42 });
+    animate();
+    tick(17);
+    animate();
+    const [attempt, retry, next] = peer.messages('input');
+    assert.deepEqual(attempt, retry);
+    assert.deepEqual(attempt.ports, [0x807f1234, 0, 0, 0]);
+    assert.deepEqual(next.ports, [0, 42, 0, 0]);
+});
+
+test('strict lockstep retries a rejected current input before advancing even with zero delay', async t => {
+    const { n, peer, animate, core, frames } = await started(t);
+    n.applyNegotiatedInputDelay(0);
+    n.startRunning(0, true);
+    peer.receive('input', input);
+    const send = peer.send.bind(peer);
+    peer.send = () => { throw new Error('busy'); };
+    animate();
+    assert.deepEqual(frames, []);
+    peer.send = send;
+    core._netplay_capture_local_input = () => 0;
+    animate();
+    assert.deepEqual(frames, [0]);
+    assert.equal(peer.messages('input')[0].buttons, 0x1234);
+});
+
+test('guests wait for a complete host frame and discard old input after a repair', async t => {
+    const { n, peer, animate, tick, ports, frames } = await started(t, 'client', [1, 2, 3]);
+    const resume = { player: 1, frame: 0, initial: true, input_epoch: 1 };
+    const packet = { player: 1, frame: 0, input_epoch: 1, ports: [1, 2, 3, 0], fallback: 2 };
+    peer.receive('resume', resume);
+    peer.receive('input', { ...packet, player: 3 });
+    peer.receive('input', { ...input, player: 1 });
+    animate();
+    animate();
+    assert.equal(peer.messages('input').length, 1);
+    assert.deepEqual(n.missingInputPlayers, [1]);
+    assert.deepEqual(frames, []);
+    peer.receive('input', packet);
+    peer.receive('input', { ...packet, ports: [9, 9, 9, 0] });
+    peer.receive('input', { ...packet, frame: 1 });
+    animate();
+    assert.deepEqual(ports.map(port => port[1]), [1, 2, 3, 0]);
+    assert.deepEqual(n.stats.fallbackFrames, [0, 1, 0, 0]);
+    peer.receive('pause', { player: 1 });
+    peer.receive('resume', { ...resume, initial: false, input_epoch: 2, frame: 1 });
+    peer.receive('input', { ...packet, frame: 1 });
+    tick(17);
+    animate();
+    assert.equal(n.currentFrame, 1);
+    peer.receive('input', { ...packet, input_epoch: 2, frame: 1, ports: [0, 7, 0, 0] });
+    animate();
+    assert.equal(ports[5][1], 7);
+    peer.receive('resume', resume);
+    peer.receive('resume', { ...resume, input_epoch: 2 });
+    assert.equal(n.currentFrame, 2);
+    assert.equal(n.inputEpoch, 2);
+    peer.receive('input', { ...packet, input_epoch: 2, frame: 2, ports: [0, 0, -1, 0] });
+    assert.equal(n.state, 'error');
+    assert.equal(n.currentFrame, 2);
+});
+
+test('host repairs rotate the input epoch and empty queued guest samples', async t => {
+    const { n, peer, animate, tick } = await started(t, 'host', [1, 2, 3]);
+    for (const player of [2, 3]) n.peerHellos.set(player, n.compatibilityHello());
+    n.resumeAsHost(0, true);
+    const sample = { input_epoch: 1, frame: 0, player: 2, sample: 7 };
+    peer.receive('input', sample);
+    animate();
+    assert.equal(n.synchronizeManagedState(), true);
+    for (const player of [2, 3])
+        peer.receive('state_sync_ack', { player, frame: 1, ok: true, hash });
+    assert.deepEqual(peer.messages('resume').map(m => m.input_epoch), [1, 2]);
+    peer.receive('input', { ...sample, frame: 1 });
+    for (let i = 0; i < 3; i++) {
+        tick(17);
+        animate();
+    }
+    assert.deepEqual(peer.messages('input').map(m => m.ports[1]), [0, 0, 0, 0]);
+});
+
+test('a suspended guest bounds its pending frames and clears the backlog at restart', async t => {
+    const { n, peer, failures } = await started(t, 'client', [1, 2, 3]);
+    peer.receive('resume', { player: 1, frame: 0, initial: true, input_epoch: 1 });
+    for (let frame = 0; frame <= 601; frame++)
+        peer.receive('input', { player: 1, frame, input_epoch: 1, ports: [0, 0, 0, 0], fallback: 0 });
+    assert.equal(n.hostFrameQueue.size, 600);
+    assert.equal(n.state, 'error');
+    assert.match(failures[0][1], /Rejoin/);
+    peer.receive('room_started', { room, status: 'running', player_slots: [1, 2] });
+    assert.equal(n.inputEpoch, 0);
+    assert.equal(n.hostFrameQueue.size, 0);
+});
+
+// Run independent frame pumps on a virtual network. Compare every native
+// controller call, including inputs chosen while a peer could not render.
+for (const count of [3, 4]) {
+    test(count + ' players keep pace through a slow link and guest stalls', t => {
+        const { n: host, app, core, tick, inject } = fixture(t);
+        inject('requestAnimationFrame', () => {});
+        const players = Array.from({ length: count }, (_, i) => i + 1);
+        const peers = players.map(p => p === 1 ? host : new N64Netplay(app));
+        const traces = peers.map(() => []);
+        const network = [];
+        let step = 0, active;
+        core._netplay_capture_local_input = () => active.player * 1000 + active.currentFrame;
+        core._netplay_set_controller_input = (...port) => traces[active.player - 1].push(port);
+        for (const [index, peer] of peers.entries()) {
+            const player = index + 1;
+            Object.assign(peer, {
+                role: player === 1 ? 'host' : 'client', player, fps: 60,
+                state: 'paused', sessionPlayers: players, roomInputDelay: 3,
+                hidePanel() {}, updatePanel() {},
+                transport: { readyState: 1, send(data) {
+                    const message = { ...JSON.parse(data), player };
+                    const targets = player === 1 ? peers.slice(1) : [host];
+                    for (const target of targets) {
+                        // P3 has ~300 ms RTT and a half-second upstream backlog.
+                        const lag = player === 3 || target.player === 3 ? 9 : 1;
+                        const due = player === 3 && step >= 45 && step < 75 ?
+                            75 + lag : step + lag;
+                        network.push({ due, target, data: JSON.stringify(message) });
+                    }
+                } }
+            });
+            host.connectionQuality.set(player, { rtt: player === 3 ? 300 : 10, jitter: 5 });
+            if (player !== 1) host.peerHellos.set(player, peer.compatibilityHello());
+        }
+        host.resumeAsHost(0, true);
+        assert.equal(host.inputDelay, 3);
+        for (; step < 210; step++) {
+            const ready = network.filter(m => m.due === step);
+            for (const m of ready) m.target.onTransportMessage(m.data);
+            for (active of peers) {
+                // P4's browser stops rendering for a second while P3 is stalled.
+                if (active.player === 4 && step >= 40 && step < 100) continue;
+                if (active.currentFrame < 180) active.pump(performance.now());
+            }
+            assert.equal(host.currentFrame, Math.min(180, step + 1));
+            assert.equal(peers[1].currentFrame, Math.min(180, step));
+            tick(17);
+        }
+        assert.equal(host.stats.framesStalled, 0);
+        assert.equal(peers[1].stats.framesStalled, 0);
+        assert.equal(host.stats.fallbackFrames[1], 0);
+        assert.equal(host.stats.hashComparisons, 6 * (count - 1));
+        assert.equal(host.stats.hashMismatches, 0);
+        for (const peer of peers.slice(1)) {
+            assert.equal(peer.currentFrame, 180);
+            assert.deepEqual(traces[peer.player - 1], traces[0]);
+            assert.deepEqual(peer.stats.fallbackFrames, host.stats.fallbackFrames);
+        }
+        for (const player of players.slice(2)) {
+            const buttons = frame => traces[0][frame * 4 + player - 1][1];
+            assert.ok(buttons(35) >= player * 1000);
+            assert.equal(buttons(70), 0);
+            assert.ok(buttons(179) >= player * 1000);
+        }
+    });
+}
 
 test('compressed host snapshots advertise the wire size, and a bad frame cannot acknowledge them', async t => {
     const { n, peer, inject } = await started(t);

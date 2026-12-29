@@ -883,7 +883,8 @@ class N64ServerlessHostSession {
 
         const forwarded = Object.assign({}, message, { player: player });
         if (player !== 1 &&
-            (message.type === 'state_hash' ||
+            ((message.type === 'input' && message.input_epoch !== undefined) ||
+             message.type === 'state_hash' ||
              message.type === 'state_sync_ack' ||
              message.type === 'checkpoint_digest' ||
              message.type === 'checkpoint_ready' ||
@@ -1737,7 +1738,12 @@ class N64ServerlessNetplayTransport {
         if (!this.acceptedPeers.has(peerId))
             return;
         void this.sendAction(this.controlAction, message, peerId)
-            .catch((error) => this.emitError(error));
+            .catch((error) => {
+                // A departing guest's last write may reject after the
+                // coordinator has already restarted the remaining players.
+                if (!this.closed && this.acceptedPeers.has(peerId))
+                    this.emitError(error);
+            });
     }
 
     sendBinaryToPeers(data, peerIds) {

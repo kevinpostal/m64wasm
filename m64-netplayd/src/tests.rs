@@ -588,6 +588,13 @@ mod unit {
         deny(r, a, json!({"type":"input","player":1}), "assigned");
         let input = json!({"type":"input","player":2,"frame":14});
         assert_eq!(delivery(&send(r, a, input.clone()), &[h,b], "input"), input);
+        let sample = json!({"type":"input","player":2,"frame":14,"input_epoch":1,"sample":42});
+        assert_eq!(delivery(&send(r, a, sample.clone()), &[h], "input"), sample);
+        let frame = json!({
+            "type":"input","player":1,"frame":15,"input_epoch":1,
+            "ports":[0,42,0,0],"fallback":4
+        });
+        assert_eq!(delivery(&send(r, h, frame.clone()), &[a,b], "input"), frame);
         error(&r.handle_binary(a, Bytes::new()), a, "host");
         let binary = r.handle_binary(h, Bytes::from_static(&[0,255]));
         assert_eq!(binary[0].targets, [a,b]);
@@ -864,7 +871,8 @@ mod unit {
             assert!(*stop.borrow());
             Ok(())
         };
-        let no_transport: Option<fn(Receiver<bool>) -> std::future::Ready<Result<(), String>>> = None;
+        type Listener = fn(Receiver<bool>) -> std::future::Ready<Result<(), String>>;
+        let no_transport: Option<Listener> = None;
         let cancel = tokio::task::yield_now();
         assert_eq!(supervise(drain, no_transport, cancel).await, Ok(()));
         let stopped = |mut stop: Receiver<bool>| async move {

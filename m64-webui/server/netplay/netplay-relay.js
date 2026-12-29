@@ -960,11 +960,11 @@ function createNetplayRelay(options = {}) {
             return;
         }
         const forwarded = Object.assign({}, message, { player: meta.player });
-        // Client hashes and restore acknowledgements are consumed only by the
-        // authoritative host. Avoid multiplying diagnostic traffic across
-        // every client in a four-player room.
+        // Only the host consumes guest samples in a host-paced match.
+        // Untagged lockstep inputs still go to every other player.
         if (meta.player !== 1 &&
-            (message.type === 'state_hash' ||
+            ((message.type === 'input' && message.input_epoch !== undefined) ||
+             message.type === 'state_hash' ||
              message.type === 'state_sync_ack' ||
              message.type === 'checkpoint_digest' ||
              message.type === 'checkpoint_ready' ||

@@ -1454,7 +1454,10 @@ impl RelayState {
             return vec![Self::error(connection_id, "Malformed JSON message.")];
         };
         object.insert("player".into(), Value::from(peer.player));
-        if peer.player != 1 && HOST_DIRECTED_TYPES.contains(&message_type.as_str()) {
+        // Only the host schedules tagged guest samples. Legacy lockstep
+        // inputs and the host's complete frames still go to every peer.
+        let sample = message_type == "input" && object.contains_key("input_epoch");
+        if peer.player != 1 && (sample || HOST_DIRECTED_TYPES.contains(&message_type.as_str())) {
             let host = room.players.get(&1).copied().into_iter().collect();
             return vec![Delivery::json_many(host, message)];
         }

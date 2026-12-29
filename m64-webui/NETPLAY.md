@@ -1,16 +1,44 @@
 # Netplay
 
-This is a two-to-four-player delayed-lockstep implementation. Player 1 is the
-authoritative host and the other browsers receive N64 controller slots 2
-through 4. Every browser executes locally, but none may run a frame until
-frame-numbered input exists for every occupied player slot. There is no
-rollback or input prediction.
+Player 1 hosts the match. The other browsers receive N64 controller slots 2
+through 4. Every browser emulates the game locally and executes the same
+controller inputs in frame order, without rollback.
+
+## Playing with a slow connection
+
+**Three or four active players** use host pacing by default when everyone
+has an updated browser. Choose a host whose device can sustain the game's
+frame rate and whose connection is stable. Keep the host tab in the foreground.
+The host sends the final controller values for all four ports every frame.
+If one or two guests lag, the host handles each missing controller separately.
+
+- The host keeps the configured input delay. A high guest ping no longer
+  raises the delay for the whole room.
+- If a guest misses a frame, the host holds their last buttons and stick
+  position for up to three frames (50 ms at 60 FPS), then releases them.
+  Late inputs can take effect on a later frame. During long stalls, some
+  presses may be delayed or lost.
+- A guest waiting on the network can fall behind. Once packets arrive, that
+  browser can run one extra frame per refresh to catch up. Other players
+  continue at the host's pace.
+- Open **Netplay** to check the active mode. **Fallback frames** counts how
+  often the host had to hold or release each guest's controls. **Stalls**
+  counts frames this browser waited to run. A rising fallback count for one
+  player can coexist with zero stalls for everyone else.
+
+**Two active players** and rooms with an older browser use delayed lockstep.
+The host can also choose lockstep for a larger match by turning off **Keep
+playing through guest lag when hosting 3–4 players** under **Connection
+settings** before creating the room. In lockstep every browser waits for
+all occupied ports. The host may raise the delay at startup to accommodate
+measured latency and jitter. The active player count matters even when a
+room has spare slots.
 
 ## Connection modes
 
 The emulation protocol is independent of the connection mechanism. The UI
 offers both modes and they share compatibility checks, controller assignment,
-lockstep, state verification, and repair logic.
+input scheduling, state verification, and repair logic.
 
 | Mode | Browser transport | Room coordinator | ROM path |
 | --- | --- | --- | --- |
@@ -159,9 +187,8 @@ configured hosted relay; insecure `ws://` endpoints are not accepted by the
 room UI. The adapter supplies the required HTTPS/WSS schemes and default port
 443 internally; they are never needed in the endpoint field.
 
-Dedicated gameplay remains reliable and ordered on both transports. This is
-intentional: the emulator cannot advance without every occupied player's
-frame-numbered input and does not currently retransmit application datagrams.
+Dedicated gameplay remains reliable and ordered on both transports. Every
+guest needs the full sequence of host frames or lockstep inputs.
 WebTransport uses datagrams only for disposable latency probes, so their RTT
 measurement is not delayed behind a large reliable state packet.
 WebRTC direct mode continues to use WebSocket-based Nostr signaling, but its
@@ -236,7 +263,7 @@ To test multiplayer, use the following steps.
    device's browser storage so future sessions start with the host's copy.
 8. Use the first local controller, keyboard mapping, or mobile touch controls
    on each device. The relay assigns that input to the displayed N64 player
-   slot. Initial delay frames are neutral; subsequent input is submitted for
+   slot. Initial delay frames are neutral. The normal input target is
    `current_frame + input_delay`.
 
 Once joined, the room browser is replaced by four controller-port
@@ -246,15 +273,8 @@ can move or swap players using
 the port selector without latency refreshes closing the selector.
 In dedicated mode this is measured through the relay; in direct mode it is
 measured over the host connection. Green is good, yellow is fair, and red
-indicates that the connection is likely to stall the room. Because lockstep
-waits for every occupied slot, the slowest player generally determines room
-smoothness. At match start the host uses these measurements to raise the
-room's input buffer when the configured delay is too short for the measured
-latency and jitter. A catch-up status names the player and frame whose network
-packet has not arrived; it does not mean that player needs to press a button.
-After an authoritative state repair, every peer discards the old timeline's
-queued input window and submits a fresh one. A revised packet for a frame that
-has not executed is adopted instead of being treated as a fatal room error.
+indicates high latency or jitter. A catch-up status identifies the missing
+network packet. The player does not need to press a button.
 To leave, open **Netplay** and use the leave button twice; the second click
 becomes available after a short safety delay and the prompt expires.
 
@@ -305,6 +325,28 @@ will block mixed content. ROM compatibility hashing uses Web Crypto, so a
 browser on another machine also needs the page served from an HTTPS secure
 context; plain HTTP is supported by browsers only for localhost development.
 
+## Host-paced input protocol
+
+The optional `host_frames` flag travels in the protocol-7 `hello` message
+and stays out of matchmaking keys. The host enables the mode only when every
+guest advertises support. A positive `input_epoch` in `resume` identifies
+the new input window. Each restart or repair opens a fresh window so old
+samples cannot alter the restored game.
+
+- Guests send `input` with the epoch, their current frame and a packed
+  controller sample. The coordinator assigns the sender's port. Updated
+  relays send tagged guest samples only to the host. Older relays broadcast
+  them, and other guests ignore them.
+- The host schedules samples per port. Overdue samples can use the next
+  available frame. Bursts are coalesced within two additional frames. The
+  host ignores duplicate samples, samples ahead of its playhead and samples
+  more than 60 frames old.
+- Each host `input` contains the epoch, frame number, four packed `ports`
+  and a `fallback` bit mask indexed from bit 0 for port 1. Each unsigned
+  32-bit value contains buttons in the low 16 bits, followed by signed X
+  and Y bytes. Guests apply only complete frames from player 1, including
+  the host's decision for their own port.
+
 ## Deliberate desynchronization test
 
 While all panels show `running`, invoke the test action from a non-host
@@ -325,14 +367,12 @@ resynchronization successful
 
 Every peer pauses. The host serializes its current boundary state and normally
 broadcasts only changed 4 KiB pages relative to the latest byte-identical
-checkpoint. All clients reconstruct the complete state, discard inputs older
-than `M`, preserve future inputs, recalculate the hash, and acknowledge it.
+checkpoint. All clients reconstruct the complete state, recalculate the
+hash, and acknowledge it. Every peer discards queued inputs from the old
+timeline and starts a fresh input window at `M`.
 The host resumes only after every client succeeds. If there is no mutually
 confirmed checkpoint, or the page delta would be at least 90% as large as a
-full snapshot, the host safely falls back to a complete state transfer. If the
-boundary jumps past an unsent local input, each peer fills only that missing
-portion of its delayed-input pipeline from its currently polled controller
-state.
+full snapshot, the host safely falls back to a complete state transfer.
 
 Useful successful-session console messages include:
 
@@ -394,16 +434,12 @@ controller paks. The current fixed buffer is therefore
   **Pause game until room is full** is enabled. Late joins safely restart the
   authoritative-state handshake, and **Do not disturb** makes them subject to
   host approval.
-- Inputs are delayed lockstep. A missing network packet briefly stalls
-  emulation and can cause audio underruns; no previous input is reused. Reusing
-  or predicting input independently would let peers execute different frames
-  and desynchronize the game.
-- The configured input delay is a minimum. The host can raise it at match start
-  from measured latency and jitter, and every peer adopts the same value.
-  Changing it safely during play still requires every peer to pause on an
-  agreed frame, rebuild its queued-input window, and resume together; changing
-  one browser's number in place would create missing or conflicting frame
-  inputs.
+- Host pacing depends on the host's browser and network. If the host stalls,
+  everyone can still pause. Joins, departures, ROM changes and state repairs
+  may also interrupt the room. Guests must rejoin if their backlog exceeds
+  600 frames (about ten seconds at 60 FPS).
+- Lockstep can stall the room on any missing input. Either mode can cause
+  audio underruns on a device that falls behind.
 - The first authoritative state is roughly 16.3 MiB. Dedicated mode sends it
   uncompressed in one binary WebSocket message. Direct mode compresses it when
   beneficial and lets Trystero chunk the WebRTC transfer. Repairs are page

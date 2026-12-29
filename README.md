@@ -11,7 +11,9 @@ Use **Load ROM** to open a game you provide, then open **Netplay** in the top ri
 - **Direct WebRTC** lets you click **Host Direct Game** and share an invite link. The host's browser coordinates the room and can send the ROM directly to guests.
 - **Online rooms** lets you browse open rooms, use **Quick Match**, or click **Create Room** and send an invite. Hosts can hide rooms, approve joins with **Do Not Disturb**, and choose whether to wait for every player slot to fill. Guests can use **Load & Join** when the game is available from their browser's local library, the catalog, or the relay's optional ROM cache.
 
-Each browser runs the same game and waits for every player's input before advancing a frame. The host supplies the starting emulator state and save data, and the room can resynchronize from the host when players' states diverge. The browser keeps a local ROM library and named save states for later sessions. [Netplay guide](m64-webui/NETPLAY.md)
+Each browser runs the same game locally. In three- and four-player matches with updated browsers, the host can keep the game moving through guest lag. For each missing guest, the host briefly holds the last input, then releases the controls. Everyone uses the same inputs. Two-player matches and rooms with older clients wait for every player.
+
+The host supplies the starting emulator state and save data, and the room can resynchronize from the host when players' states diverge. The browser keeps a local ROM library and named save states for later sessions. [Netplay guide](m64-webui/NETPLAY.md)
 
 ## Repository layout
 

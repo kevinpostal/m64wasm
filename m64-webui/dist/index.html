@@ -754,6 +754,11 @@
             white-space: nowrap;
         }
 
+        .netplay-stats-grid .netplay-fallback {
+            grid-column: 1 / -1;
+            white-space: normal;
+        }
+
         .netplay-diagnostics-actions {
             display: flex;
             align-items: center;
@@ -1062,6 +1067,7 @@
                     <span>Divergences <strong id="netplayDivergences">0</strong></span>
                     <span>Frames <strong id="netplayFramesExecuted">0</strong></span>
                     <span>Stalls <strong id="netplayFramesStalled">0</strong></span>
+                    <span class="netplay-fallback">Fallback frames <strong id="netplayFallbackFrames">-</strong></span>
                     <span>Checks <strong id="netplayHashComparisons">0</strong></span>
                     <span>Mismatches <strong id="netplayHashMismatches">0</strong></span>
                     <span>Sync data <strong id="netplaySyncBytes">0</strong></span>
@@ -1169,6 +1175,7 @@
                         <div id="netplayPlayerRosterView" class="netplay-player-roster" hidden>
                             <div id="netplayInviteStatus" class="sr-only" role="status"></div>
                             <div id="netplayPlayerRoster" class="netplay-player-list"></div>
+                            <div id="netplayInputPolicy" class="small text-muted"></div>
                             <div id="netplayLobbyHint" class="small text-muted mt-1"></div>
                         </div>
                     </section>
@@ -1225,6 +1232,11 @@
                     <label class="toolbar-delay">Input delay (frames)
                         <input id="netplayInputDelay" class="form-control form-control-sm"
                             type="number" min="0" max="30" value="6" aria-label="Netplay input delay">
+                    </label>
+                    <label class="netplay-policy-toggle" for="netplayHostFrames">
+                        <span>Keep playing through guest lag when hosting 3–4 players</span>
+                        <input id="netplayHostFrames" type="checkbox" checked>
+                        <span class="netplay-toggle-track" aria-hidden="true"></span>
                     </label>
                     <div id="netplayServerSettings" class="toolbar-server">
                         <label for="netplayServerUrl">Netplay server</label>
@@ -2091,8 +2103,8 @@
     <script src="settings.js?v=11"></script>
     <script src="romlist.js?v=2"></script>
     <script src="netplay-dedicated.js?v=8"></script>
-    <script src="netplay-serverless.js?v=10"></script>
-    <script src="netplay.js?v=27"></script>
+    <script src="netplay-serverless.js?v=11"></script>
+    <script src="netplay.js?v=28"></script>
     <script type="text/javascript">
         var rando = Math.floor(Math.random() * Math.floor(100000));
         var script = document.createElement('script');

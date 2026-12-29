@@ -1,5 +1,69 @@
-/* Two-to-four-player delayed-lockstep netplay.
- * Serialized states use binary transport packets; control traffic is JSON. */
+/* Only the host schedules controller samples in a host-paced match. The
+ * source frame is the guest's playhead when it sampled the controller.
+ * A late sample can still control a future frame, never an executed one. */
+class N64HostInputs {
+    static holdFrames = 3;
+    static maxBacklog = 600;
+
+    constructor(players, start, delay) {
+        this.start = start;
+        this.delay = delay;
+        this.pending = null;
+        this.slots = new Map(players.map(player => [player, {
+            latest: start - 1, tail: start - 1, queue: new Map(),
+            previous: 0, misses: 0
+        }]));
+    }
+
+    enqueue(player, frame, sample, current) {
+        const slot = this.slots.get(player);
+        if (!slot || !Number.isSafeInteger(frame) || frame <= slot.latest ||
+            frame > current || current - frame > 60 ||
+            !Number.isInteger(sample) || sample < 0 || sample > 0xffffffff)
+            return;
+        slot.latest = frame;
+        // Keep short taps in order through jitter, but coalesce a burst of
+        // overdue samples instead of building up seconds of input latency.
+        const target = Math.max(frame + this.delay, this.pending ? current + 1 : current);
+        slot.tail = Math.min(target + 2, Math.max(target, slot.tail + 1));
+        slot.queue.set(slot.tail, sample);
+    }
+
+    resolve(frame, epoch) {
+        // A synchronous transport error can occur partway through fan-out.
+        // Retrying must send exactly what the first recipient already saw.
+        if (this.pending)
+            return this.pending;
+        const ports = [0, 0, 0, 0];
+        let fallback = 0;
+        for (const [player, slot] of this.slots) {
+            const sample = slot.queue.get(frame);
+            if (sample !== undefined) {
+                ports[player - 1] = sample;
+            } else if (frame >= this.start + this.delay) {
+                fallback |= 1 << (player - 1);
+                // Briefly bridge jitter, then release stuck buttons/sticks.
+                if (slot.misses < N64HostInputs.holdFrames)
+                    ports[player - 1] = slot.previous;
+            }
+        }
+        this.pending = { type: 'input', player: 1, frame, input_epoch: epoch,
+            ports, fallback };
+        return this.pending;
+    }
+
+    // Advance the queues only after the transport accepted the whole frame.
+    commit() {
+        const packet = this.pending;
+        this.pending = null;
+        for (const [player, slot] of this.slots) {
+            slot.misses = slot.queue.delete(packet.frame) ? 0 : slot.misses + 1;
+            slot.previous = packet.ports[player - 1];
+        }
+    }
+}
+
+/* Serialized states use binary transport packets; control traffic is JSON. */
 class N64Netplay {
     constructor(app) {
         this.app = app;
@@ -47,6 +111,8 @@ class N64Netplay {
         this.checkpointInterval = 300;
         this.inputs = new Map();
         this.localSentFrames = new Set();
+        this.inputEpochSequence = 0;
+        this.resetHostFrames();
         this.localHashes = new Map();
         this.remoteHashes = new Map();
         this.remoteComponents = new Map();
@@ -166,6 +232,7 @@ class N64Netplay {
         return {
             framesExecuted: 0,
             framesStalled: 0,
+            fallbackFrames: [0, 0, 0, 0],
             hashComparisons: 0,
             hashMismatches: 0,
             stateSyncBytesSent: 0,
@@ -272,6 +339,7 @@ class N64Netplay {
         const serverInput = document.getElementById('netplayServerUrl');
         const modeInput = document.getElementById('netplayMode');
         const delayInput = document.getElementById('netplayInputDelay');
+        this.hostFramesToggle = document.getElementById('netplayHostFrames');
         const roomInput = document.getElementById('netplayRoomId');
         serverInput.addEventListener('keydown', (event) => {
             if (event.key === 'Enter')
@@ -851,6 +919,7 @@ class N64Netplay {
             'Divergences: ' + this.stats.hashMismatches,
             'Frames executed: ' + this.stats.framesExecuted,
             'Frames stalled: ' + this.stats.framesStalled,
+            'Fallback frames: ' + this.fallbackSummary(),
             'Hash checks: ' + this.stats.hashComparisons,
             'Hash mismatches: ' + this.stats.hashMismatches,
             'Sync data: ' + this.formatBytes(this.stats.stateSyncBytesSent),
@@ -1773,6 +1842,7 @@ class N64Netplay {
             .map((cheat) => ({ address: cheat.address, value: cheat.value }));
         return {
             type: 'hello',
+            host_frames: true,
             protocol: this.protocolVersion,
             rom_hash: this.romHash,
             build_id: this.buildId,
@@ -1791,6 +1861,8 @@ class N64Netplay {
     matchmakingKey() {
         const hello = this.compatibilityHello();
         delete hello.type;
+        // Optional session capabilities must not split protocol-7 lobbies.
+        delete hello.host_frames;
         return JSON.stringify(hello);
     }
 
@@ -2440,6 +2512,7 @@ class N64Netplay {
         this.currentFrame = 0;
         this.inputs.clear();
         this.localSentFrames.clear();
+        this.resetHostFrames();
         this.localHashes.clear();
         this.remoteHashes.clear();
         this.remoteComponents.clear();
@@ -2994,6 +3067,7 @@ class N64Netplay {
             this.roomPlayers = [];
             this.roomPlayerNames.clear();
             this.sessionPlayers = [];
+            this.resetHostFrames();
             this.roomStatus = '';
             this.roomName = '';
             this.roomHidden = false;
@@ -3402,6 +3476,8 @@ class N64Netplay {
             return;
         }
         if (message.phase === 'initial_state_loaded' && this.role === 'host') {
+            if (this.initialStateLoaded.has(peerPlayer))
+                return;
             if (!this.initialStateSent || message.frame !== 0 ||
                 message.hash !== this.lastLocalHash) {
                 this.setError(
@@ -3411,16 +3487,30 @@ class N64Netplay {
             }
             this.initialStateLoaded.add(peerPlayer);
             this.checkpointReady.add(peerPlayer);
-            if (this.hasEveryOtherPlayer(this.initialStateLoaded)) {
-                const delay = this.recommendedInputDelay();
-                this.applyNegotiatedInputDelay(delay);
-                this.sendJson({
-                    type: 'resume', frame: 0, initial: true,
-                    input_delay: delay
-                });
-                this.startRunning(0, true);
-            }
+            if (this.hasEveryOtherPlayer(this.initialStateLoaded))
+                this.resumeAsHost(0, true);
         }
+    }
+
+    resumeAsHost(frame, initial) {
+        const hostPaced = initial ?
+            this.sessionPlayers.length >= 3 &&
+            this.hostFramesToggle?.checked !== false &&
+            this.otherPlayers().every(player =>
+                this.peerHellos?.get(player)?.host_frames === true) :
+            !!this.inputEpoch;
+        if (initial)
+            this.applyNegotiatedInputDelay(hostPaced ?
+                this.roomInputDelay : this.recommendedInputDelay());
+        const message = { type: 'resume', frame, initial,
+            input_delay: this.inputDelay };
+        if (hostPaced)
+            message.input_epoch = ++this.inputEpochSequence;
+        if (!this.sendJson(message)) {
+            this.setError('Could not send the host resume message.');
+            return;
+        }
+        this.startRunning(frame, initial, message.input_epoch);
     }
 
     onStateTransferStart(message) {
@@ -3524,17 +3614,28 @@ class N64Netplay {
         }
     }
 
-    startRunning(frame, initial) {
+    resetHostFrames(frame = 0, epoch = 0) {
+        this.inputEpoch = epoch;
+        // A guest can become host after a slot swap or host migration.
+        if (epoch)
+            this.inputEpochSequence = Math.max(this.inputEpochSequence, epoch);
+        this.hostInputs = epoch && this.role === 'host' ?
+            new N64HostInputs(this.sessionPlayers, frame, this.inputDelay) : null;
+        this.hostFrameQueue = new Map();
+        this.nextHostFrame = frame;
+    }
+
+    startRunning(frame, initial, epoch = 0) {
         this.currentFrame = frame;
-        if (initial)
-            this.seedInitialInputs();
+        this.resetHostFrames(frame, epoch);
         this.discardBefore(frame);
-        if (!initial) {
-            // Inputs queued before an authoritative restore belong to the old
-            // timeline. Every peer drops that window and samples a fresh,
-            // identical-sized one after receiving the host's resume message.
+        if (epoch || !initial)
             this.resetInputWindow(frame);
-            this.fillLocalInputPipeline(frame);
+        if (!epoch) {
+            if (initial)
+                this.seedInitialInputs();
+            else
+                this.fillLocalInputPipeline(frame);
         }
         this.inputWaitStarted = null;
         this.stallRecordedFrame = -1;
@@ -3552,6 +3653,11 @@ class N64Netplay {
         // The host's resume marks when input belongs to the active timeline.
         if (this.state !== 'running')
             return;
+        if (this.inputEpoch || message.input_epoch !== undefined) {
+            if (this.inputEpoch && message.input_epoch === this.inputEpoch)
+                this.onHostPacedInput(message);
+            return;
+        }
         const frame = Number(message.frame);
         const player = Number(message.player);
         if (!Number.isSafeInteger(frame) || frame < 0 ||
@@ -3589,6 +3695,35 @@ class N64Netplay {
         this.storeInput(frame, player, input);
     }
 
+    onHostPacedInput(message) {
+        const { player, frame, sample, ports, fallback } = message;
+        if (this.hostInputs) {
+            if (player !== 1)
+                this.hostInputs.enqueue(player, frame, sample, this.currentFrame);
+            return;
+        }
+        // Older relays also fan out raw guest samples. Only the assigned
+        // host may commit a frame, including our own controller.
+        if (player !== 1 || frame < this.nextHostFrame)
+            return;
+        if (frame !== this.nextHostFrame ||
+            !Number.isInteger(fallback) || fallback < 0 || fallback > 14 ||
+            (fallback & 1) || !Array.isArray(ports) || ports.length !== 4 ||
+            ports.some((value, index) =>
+                !Number.isInteger(value) || value < 0 || value > 0xffffffff ||
+                ((value || (fallback & (1 << index))) &&
+                 !this.sessionPlayers.includes(index + 1)))) {
+            this.setError('The host sent an invalid or incomplete input frame.');
+            return;
+        }
+        if (this.hostFrameQueue.size >= N64HostInputs.maxBacklog) {
+            this.setError('This device fell too far behind the host. Rejoin the room to catch up.');
+            return;
+        }
+        this.hostFrameQueue.set(frame, { ports, fallback });
+        this.nextHostFrame++;
+    }
+
     getFrameInputs(frame) {
         if (!this.inputs.has(frame))
             this.inputs.set(frame, [null, null, null, null, null]);
@@ -3616,14 +3751,17 @@ class N64Netplay {
         return sent;
     }
 
-    captureLocalInput() {
-        const value = Module._netplay_capture_local_input() >>> 0;
+    unpackController(value) {
         const signedByte = (byte) => byte > 127 ? byte - 256 : byte;
-        const input = {
+        return {
             buttons: value & 0xffff,
             stick_x: signedByte((value >>> 16) & 0xff),
             stick_y: signedByte((value >>> 24) & 0xff)
         };
+    }
+
+    captureLocalInput() {
+        const input = this.unpackController(Module._netplay_capture_local_input());
         const arrowMode = document.getElementById('netplayArrowAnalog');
         const controller = this.app.rivetsData.inputController;
         if (arrowMode && arrowMode.checked && controller) {
@@ -3651,26 +3789,82 @@ class N64Netplay {
         if (this.state !== 'running' || time < this.nextFrameTime)
             return;
 
+        if (this.inputEpoch) {
+            this.pumpHostFrames(time);
+            return;
+        }
+
         // Retry any locally rejected send in the active input window. Most
         // iterations are Set lookups; only the new tail frame is normally sent.
         this.fillLocalInputPipeline(this.currentFrame);
 
         const frameInputs = this.getFrameInputs(this.currentFrame);
         const missingPlayers = this.sessionPlayers.filter(
-            (player) => !frameInputs[player]);
-        if (missingPlayers.length) {
-            this.waitingForInput = true;
-            this.missingInputPlayers = missingPlayers;
-            if (this.inputWaitStarted === null)
-                this.inputWaitStarted = performance.now();
-            if (this.stallRecordedFrame !== this.currentFrame) {
-                this.stats.framesStalled++;
-                this.stallRecordedFrame = this.currentFrame;
-                this.updatePanel();
+            (player) => !frameInputs[player] ||
+                (player === this.player && !this.localSentFrames.has(this.currentFrame)));
+        if (missingPlayers.length)
+            return this.waitForInputs(missingPlayers);
+        this.runFrame(frameInputs, time);
+    }
+
+    pumpHostFrames(time) {
+        const frame = this.currentFrame;
+        if (!this.localSentFrames.has(frame) && !this.hostInputs?.pending) {
+            const input = this.captureLocalInput();
+            const sample = (input.buttons | (input.stick_x << 16) |
+                (input.stick_y << 24)) >>> 0;
+            if (this.hostInputs) {
+                this.hostInputs.enqueue(1, frame, sample, frame);
+            } else if (this.sendJson({ type: 'input', player: this.player,
+                input_epoch: this.inputEpoch, frame, sample })) {
+                this.localSentFrames.add(frame);
             }
+        }
+
+        if (this.hostInputs) {
+            const packet = this.hostInputs.resolve(frame, this.inputEpoch);
+            if (!this.sendJson(packet))
+                return this.waitForInputs([1]);
+            this.hostInputs.commit();
+            this.runHostFrame(packet, time);
             return;
         }
 
+        const packet = this.hostFrameQueue.get(frame);
+        if (!packet)
+            return this.waitForInputs([1]);
+        this.runHostFrame(packet, time);
+        // A stalled guest can repay one frame of backlog per refresh. Keep
+        // a little jitter headroom and never skip emulation or hash checks.
+        if (this.state === 'running' && this.hostFrameQueue.size >= 3)
+            this.runHostFrame(this.hostFrameQueue.get(this.currentFrame), time, true);
+    }
+
+    runHostFrame(packet, time, catchingUp = false) {
+        this.hostFrameQueue.delete(this.currentFrame);
+        const inputs = [null];
+        for (let slot = 0; slot < 4; slot++) {
+            inputs.push(this.unpackController(packet.ports[slot]));
+            if (packet.fallback & (1 << slot))
+                this.stats.fallbackFrames[slot]++;
+        }
+        this.runFrame(inputs, time, catchingUp);
+    }
+
+    waitForInputs(missingPlayers) {
+        this.waitingForInput = true;
+        this.missingInputPlayers = missingPlayers;
+        if (this.inputWaitStarted === null)
+            this.inputWaitStarted = performance.now();
+        if (this.stallRecordedFrame !== this.currentFrame) {
+            this.stats.framesStalled++;
+            this.stallRecordedFrame = this.currentFrame;
+        }
+        // The first wait can be inside the panel's refresh throttle.
+        this.updatePanel();
+    }
+
+    runFrame(frameInputs, time, catchingUp = false) {
         this.waitingForInput = false;
         this.missingInputPlayers = [];
 
@@ -3697,8 +3891,9 @@ class N64Netplay {
         // `now` after emulation/hash work makes a 60 Hz browser skip the next
         // refresh and effectively run the core at 30 Hz.
         const frameInterval = 1000 / this.fps;
-        this.nextFrameTime = Math.max(
-            this.nextFrameTime + frameInterval, time);
+        if (!catchingUp)
+            this.nextFrameTime = Math.max(
+                this.nextFrameTime + frameInterval, time);
 
         if (shouldHash) {
             const hash = this.readCurrentHash();
@@ -3724,8 +3919,10 @@ class N64Netplay {
 
         this.inputs.delete(this.currentFrame - 1);
         this.localSentFrames.delete(this.currentFrame - 1);
-        this.pruneMap(this.localHashes, this.currentFrame - 120);
-        this.pruneRemoteHashes(this.currentFrame - 120);
+        // Keep hashes long enough to compare a catching-up guest's frames.
+        const oldest = this.currentFrame - (this.inputEpoch ? N64HostInputs.maxBacklog : 120);
+        this.pruneMap(this.localHashes, oldest);
+        this.pruneRemoteHashes(oldest);
         this.updatePanel();
     }
 
@@ -3903,6 +4100,8 @@ class N64Netplay {
     }
 
     onStateHash(message) {
+        if (this.inputEpoch && this.state !== 'running')
+            return;
         const player = Number(message.player);
         if (!Number.isSafeInteger(message.frame) ||
             !this.sessionPlayers.includes(player) ||
@@ -4105,6 +4304,17 @@ class N64Netplay {
             this.setError('Peer sent an invalid resume frame.');
             return;
         }
+        if (message.input_epoch !== undefined &&
+            (!Number.isSafeInteger(message.input_epoch) ||
+             message.input_epoch <= 0 || this.sessionPlayers.length < 3)) {
+            this.setError('The host sent an invalid input epoch.');
+            return;
+        }
+        // A duplicate resume must not rewind a running guest or replace
+        // a repaired timeline with a stale one.
+        if (this.inputEpoch && (!message.input_epoch ||
+            message.input_epoch <= this.inputEpoch))
+            return;
         if (message.input_delay !== undefined &&
             !this.applyNegotiatedInputDelay(Number(message.input_delay))) {
             this.setError('The host sent an invalid input-delay buffer.');
@@ -4115,7 +4325,7 @@ class N64Netplay {
             this.pendingClientRestore = false;
             console.log('resynchronization successful');
         }
-        this.startRunning(message.frame, !!message.initial);
+        this.startRunning(message.frame, !!message.initial, message.input_epoch);
     }
 
     onStateSyncAck(message) {
@@ -4145,11 +4355,7 @@ class N64Netplay {
         }
         this.discardBefore(frame);
         console.log('resynchronization successful');
-        this.sendJson({
-            type: 'resume', frame: frame, initial: false,
-            input_delay: this.inputDelay
-        });
-        this.startRunning(frame, false);
+        this.resumeAsHost(frame, false);
     }
 
     writeStateHeader(view, kind, frame, stateSize, hash) {
@@ -4639,6 +4845,14 @@ class N64Netplay {
             .join(' · ');
     }
 
+    fallbackSummary() {
+        if (!this.inputEpoch)
+            return '-';
+        return this.sessionPlayers.filter(player => player !== 1)
+            .map(player => 'P' + player + ' ' + this.stats.fallbackFrames[player - 1])
+            .join(' · ');
+    }
+
     formatBytes(bytes) {
         if (bytes < 1024)
             return bytes + ' B';
@@ -4655,6 +4869,8 @@ class N64Netplay {
         this.lastPanelUpdate = now;
         if (!preserveError) {
             let status = this.state;
+            if (this.state === 'running')
+                status += this.inputEpoch ? ' · host paced' : ' · lockstep';
             if (this.state === 'idle' &&
                 (this.connectInProgress || this.directStarting))
                 status = 'Preparing room…';
@@ -4712,6 +4928,12 @@ class N64Netplay {
         this.setText('netplayFramesExecuted', this.stats.framesExecuted);
         this.setText('netplayFramesStalled', this.stats.framesStalled);
         this.setText('netplaySummaryStalls', this.stats.framesStalled);
+        const fallback = this.fallbackSummary();
+        this.setText('netplayFallbackFrames', fallback);
+        this.setText('netplayInputPolicy', this.state === 'running' && this.inputEpoch ?
+            'When a guest lags, the host holds their last input for up to ' +
+            N64HostInputs.holdFrames + ' frames, then releases it. Fallback frames · ' +
+            fallback : '');
         this.setText('netplayHashComparisons', this.stats.hashComparisons);
         this.setText('netplayHashMismatches', this.stats.hashMismatches);
         this.setText('netplaySyncBytes',
@@ -4755,6 +4977,8 @@ class N64Netplay {
             busy || (inRoom && this.role !== 'host');
         document.getElementById('netplayInputDelay').disabled =
             inRoom || busy;
+        if (this.hostFramesToggle)
+            this.hostFramesToggle.disabled = inRoom || busy;
         document.getElementById('netplayServerUrl').disabled = inRoom || busy;
         document.getElementById('netplayRefreshRooms').disabled = inRoom || busy;
         for (const button of document.querySelectorAll(

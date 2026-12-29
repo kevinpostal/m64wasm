@@ -213,6 +213,15 @@ test('lists compatible lobbies, assigns slots, starts, and broadcasts traffic',
         assert.deepEqual(await hostMessage(), expectedInput);
         assert.deepEqual(await player2Message(), expectedInput);
 
+        const sample = { type: 'input', input_epoch: 1, frame: 7, sample: 0x807f1234 };
+        player3.send(JSON.stringify(sample));
+        assert.deepEqual(await hostMessage(), { ...sample, player: 3 });
+        const frame = { type: 'input', input_epoch: 1, frame: 9,
+            ports: [0, 0, sample.sample, 0], fallback: 2 };
+        host.send(JSON.stringify(frame));
+        assert.deepEqual(await player2Message(), { ...frame, player: 1 });
+        assert.deepEqual(await player3Message(), { ...frame, player: 1 });
+
         const statePacket =
             Buffer.from([0x4e, 0x36, 0x34, 0x53, 3, 2, 3, 4]);
         host.send(statePacket);

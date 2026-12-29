@@ -718,6 +718,14 @@ test('state, inputs and diagnostics have distinct senders and recipients in a ru
     assert.deepEqual(observer.drain(), inputs);
     assert.deepEqual(host.drain(), inputs);
     assert.deepEqual(client.drain(), []);
+    const sample = { type: 'input', frame: 14, input_epoch: 1, sample: 42 };
+    client.receive(sample);
+    assert.deepEqual(host.drain(), [{ ...sample, player: 2 }]);
+    assert.deepEqual(observer.drain(), []);
+    const frame = { type: 'input', frame: 15, input_epoch: 1, ports: [0, 42, 0, 0], fallback: 4 };
+    host.receive(frame);
+    for (const peer of [client, observer])
+        assert.deepEqual(peer.drain(), [{ ...frame, player: 1 }]);
     observer.readyState = 2;
     host.receive(bytes);
     assert.deepEqual(observer.drain(), []);
